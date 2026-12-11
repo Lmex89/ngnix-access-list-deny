@@ -2,12 +2,13 @@
 
 Bash cron pipeline: scrape suspicious client IPs from Docker proxy logs, then push
 `deny` rules into a **live** Nginx Proxy Manager (NPM) access list. Four shell scripts,
-no build system, no tests, no CI.
+no build system, no CI.
 
 ## This touches a live system
 
 - `ngnix.sh` and `main.sh` mutate a real NPM access list over the network. There is no
-  staging environment and no test suite — treat any edit to `ngnix.sh` as production.
+  staging environment — treat any edit to `ngnix.sh` as production. Run the unit tests first:
+  `python3 -m unittest tests/test_access_list.py`.
 - `--dry-run` is not side-effect free: it still authenticates, `GET`s the list, and writes
   a backup file. It only skips the final `PUT`.
 - `client_ips.txt` **is** the state. Every line in it becomes a `deny` rule on the next
@@ -28,6 +29,7 @@ no build system, no tests, no CI.
 | Apply denies from existing `client_ips.txt` | `bash ngnix.sh` |
 | Roll back latest backup | `bash rollback_access_list.sh` |
 | Roll back a specific backup | `bash rollback_access_list.sh access_list_2_YYYYMMDD_HHMMSS.json` |
+| Run unit tests (Python, mock HTTP server) | `python3 -m unittest tests/test_access_list.py` |
 
 Verification (no CI exists, `shellcheck` is **not** installed):
 
@@ -77,11 +79,24 @@ first, then `ngnix.sh`, so both work — don't "fix" the typo without updating `
 
 ## Codegraph
 
-This repo has a `.codegraph/` index. The only tool exposed in this session is
-`codegraph_explore`; the older `codegraph_search_semantic` / `codegraph_find_symbol` names no
-longer exist. With four ~150-line shell scripts, plain `Read` is usually faster.
+This repo has a `.codegraph/` index. Use `codegraph_explore` BEFORE reading files with `Read`
+or searching with `Grep` — it returns verbatim source with call paths and blast radius in one
+call. The older `codegraph_search_semantic` / `codegraph_find_symbol` names no longer exist.
+
+If you start a worktree or temporary directory, run `codegraph init` there first to build the
+index before using `codegraph_explore`.
 
 ## See also
 
-`README.md` documents every env var and cron setup. `CHECKLIST.md` lists planned hardening
-(deny-count guard, shellcheck CI, fixture tests) that does not exist yet — don't assume it.
+`README.md` documents every env var and cron setup. `CHECKLIST.md` tracks planned hardening —
+check it for current status, as some items (like API tests) are now implemented.
+
+## Agent skills
+
+### Issue tracker
+
+GitHub Issues for `Lmex89/ngnix-access-list-deny`. See `docs/agents/issue-tracker.md`.
+
+### Domain docs
+
+Single-context: `GLOSSARY.md` and `docs/adr/` at the repo root. See `docs/agents/domain.md`.
