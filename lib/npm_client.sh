@@ -86,7 +86,7 @@ api_request() {
     curl_args+=(-d "$data")
   fi
 
-  http_code=$(curl "${curl_args[@]}" -o "$response_file" 2>/dev/null) || {
+  http_code=$(curl "${curl_args[@]}" -o "$response_file") || {
     rm -f "$response_file"
     echo "ERROR: curl request failed to $url" >&2
     return 1

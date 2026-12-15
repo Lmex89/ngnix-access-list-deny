@@ -106,6 +106,36 @@ class AccessListUpdateTest(unittest.TestCase):
             {"directive": "allow", "address": "all"},
         ])
 
+    def test_missing_allow_all_is_added_after_new_denies(self):
+        self.current["clients"] = [{"directive": "deny", "address": "203.0.113.7"}]
+        self.run_update("198.51.100.1\n")
+        self.assertEqual([r["directive"] for r in self.updates[0]["clients"]],
+                         ["deny", "deny", "allow"])
+        self.assertEqual(self.updates[0]["clients"][-1],
+                         {"directive": "allow", "address": "all"})
+
+    def test_duplicate_blocklist_lines_are_deduped(self):
+        self.run_update("198.51.100.1\n198.51.100.1\n203.0.113.7\n")
+        denies = [r["address"] for r in self.updates[0]["clients"] if r["directive"] == "deny"]
+        self.assertEqual(sorted(denies), ["198.51.100.1", "203.0.113.7"])
+
+    def test_basic_auth_users_preserved_with_blanked_passwords(self):
+        self.current["items"] = [
+            {"username": "alice", "password": "masked"},
+            {"username": "bob", "password": "masked"},
+        ]
+        self.run_update("198.51.100.1\n")
+        self.assertEqual(self.updates[0]["items"], [
+            {"username": "alice", "password": ""},
+            {"username": "bob", "password": ""},
+        ])
+
+    def test_manually_added_deny_survives_apply(self):
+        self.current["clients"].append({"directive": "deny", "address": "192.0.2.50"})
+        self.run_update("198.51.100.1\n")
+        denies = {r["address"] for r in self.updates[0]["clients"] if r["directive"] == "deny"}
+        self.assertEqual(denies, {"203.0.113.7", "192.0.2.50", "198.51.100.1"})
+
     def test_dry_run_does_not_update_access_list(self):
         self.run_update("198.51.100.1\n", "--dry-run")
         self.assertEqual(self.updates, [])
@@ -253,6 +283,42 @@ class RollbackTest(unittest.TestCase):
         self.assertEqual(update["name"], self.backup_fixture["name"])
         self.assertEqual(update["satisfy_any"], self.backup_fixture["satisfy_any"])
         self.assertEqual(update["pass_auth"], self.backup_fixture["pass_auth"])
+
+    def test_rollback_dedupes_duplicate_clients(self):
+        # Backup with duplicate deny entries — rollback must dedupe them
+        self.backup_fixture["clients"] = [
+            {"directive": "deny", "address": "10.0.0.1"},
+            {"directive": "deny", "address": "10.0.0.1"},
+            {"directive": "allow", "address": "all"},
+        ]
+        backup_dir = self.directory / "access_list_backups"
+        backup_file = backup_dir / "access_list_2_20260101_120000.json"
+        backup_file.write_text(json.dumps(self.backup_fixture, indent=2))
+
+        result = self.run_rollback()
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        update = self.updates[0]
+        # Deduped: 10.0.0.1 appears only once
+        deny_ips = [c["address"] for c in update["clients"] if c["directive"] == "deny"]
+        self.assertEqual(deny_ips, ["10.0.0.1"])
+
+    def test_rollback_preserves_backup_order_no_deny_first_sort(self):
+        # Backup with allow before deny — rollback preserves that order (no sort)
+        self.backup_fixture["clients"] = [
+            {"directive": "allow", "address": "0.0.0.0/0"},
+            {"directive": "deny", "address": "10.0.0.1"},
+            {"directive": "allow", "address": "all"},
+        ]
+        backup_dir = self.directory / "access_list_backups"
+        backup_file = backup_dir / "access_list_2_20260101_120000.json"
+        backup_file.write_text(json.dumps(self.backup_fixture, indent=2))
+
+        result = self.run_rollback()
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        update = self.updates[0]
+        # Order preserved: allow, deny, allow (no deny-first sort)
+        directives = [c["directive"] for c in update["clients"]]
+        self.assertEqual(directives, ["allow", "deny", "allow"])
 
 
 class ScrapeTest(unittest.TestCase):

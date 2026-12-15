@@ -5,13 +5,13 @@
 # Single owner of the safety invariants on the Apply/Rollback path:
 #   1. Blank basic-auth passwords
 #   2. Allow-all re-added after every Deny
-#   3. Dedupe by directive|address (Apply only — Rollback preserves order)
+#   3. Dedupe by directive|address (both Apply and Rollback)
 #   4. Deny-first ordering (Apply only — Rollback preserves order)
 # Add-only: existing rules are carried over, never revoked.
 
 # Build the PUT payload from the current Access List state plus new Deny Rules.
 # Usage: build_access_list_payload '<current_json>' '<new_denies_json>' [preserve_order]
-#   preserve_order: "true" skips dedupe+sort (Rollback restores backup verbatim)
+#   preserve_order: "true" skips deny-first sort but still dedupes (Rollback)
 #                   "false" (default) applies dedupe+deny-first sort (Apply)
 build_access_list_payload() {
   local current="$1" new_denies="$2"
@@ -31,9 +31,13 @@ build_access_list_payload() {
     clients: (
       (($c.clients // []) | map({directive: .directive, address: .address}))
       + $d
+      | reduce .[] as $item ([];
+          if (map(.directive + "|" + .address) | index($item.directive + "|" + $item.address))
+          then .
+          else . + [$item]
+          end)
       | if $preserve_order then .
-        else unique_by(.directive + "|" + .address)
-             | sort_by(if .directive == "deny" then 0 else 1 end)
+        else sort_by([(if .directive == "deny" then 0 else 1 end), .address])
         end
     )
   }

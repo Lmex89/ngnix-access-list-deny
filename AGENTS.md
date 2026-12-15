@@ -31,8 +31,11 @@ no build system, no CI.
 | Roll back a specific backup | `bash rollback_access_list.sh access_list_2_YYYYMMDD_HHMMSS.json` |
 | Run unit tests (Python, mock HTTP server) | `python3 -m unittest tests/test_access_list.py` |
 
-Tests cover `ngnix.sh` only (deny ordering, allow-all preservation, dry-run) against a local
-mock HTTP server — the reader and rollback scripts have **no** tests.
+Tests cover all three pipeline stages against a local mock HTTP server: Apply
+(`AccessListUpdateTest` — deny ordering, allow-all preservation, dedupe, password blanking,
+manual deny survival, dry-run), Rollback (`RollbackTest` — password blanking, allow-all
+preservation, payload structure, dedupe, backup-order preservation), and Scrape
+(`ScrapeTest` — IP extraction, blocklist dedup, malformed IP filtering).
 
 Verification (no CI exists, `shellcheck` is **not** installed):
 
@@ -55,10 +58,12 @@ temp copy of the repo if you must not pollute it.
   diff against existing `deny` entries → `PUT`. The payload rebuilds `items` with blanked
   passwords (the API never returns them) and always re-adds `allow all`; it dedupes clients
   by `directive|address`. Dropping either behavior can lock you out or wipe basic-auth users.
-  It also pins `PATH` to standard system dirs at the top, which is what makes it cron-safe
-  (the reader and rollback do **not** pin PATH).
-- Rollback: restores a backup via `PUT` with the same password-blanking and `allow all`
-  safeguards, and first saves the current state as `…_before_rollback_<ts>.json`. No dry-run.
+  It also pins `PATH` to standard system dirs via `lib/npm_client.sh` (sourced by both
+  `ngnix.sh` and `rollback_access_list.sh`), which is what makes them cron-safe
+  (the reader does **not** pin PATH).
+- Rollback: restores a backup via `PUT` with password-blanking, `allow all` preservation,
+  and dedupe (via the shared payload module); preserves backup order (no deny-first sort).
+  First saves the current state as `…_before_rollback_<ts>.json`. No dry-run.
 - Each script resolves its own `SCRIPT_DIR`, so cwd never matters, and each loads `.env`
   from the repo root with a hand-rolled `load_env_file` loop — **not** `source`. So no shell
   expansion in `.env` values. Adding a new required variable means adding it to the

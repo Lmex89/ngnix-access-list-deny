@@ -117,13 +117,11 @@ main() {
   SAFETY_BACKUP_FILE=$(write_backup "$CURRENT" "$BACKUP_DIR" "$ACCESS_LIST_ID" "_before_rollback")
 
   # --- Build restore payload ---
-  # ORDERING DECISION: Rollback preserves the backup's client order verbatim.
-  # Unlike Apply (which dedupes and sorts deny-first), Rollback restores the
-  # exact ordering from the backup file. This is documented behavior — an
-  # operator choice: rollback means "put back exactly what was there", not
-  # "re-apply the Apply pipeline's invariants". We still use the shared
-  # payload builder for password blanking and allow-all preservation, but
-  # pass preserve_order=true to skip the dedupe+sort step.
+  # ORDERING DECISION: Rollback preserves the backup's client order (no deny-first
+  # sort), but still dedupes by directive|address via the shared payload builder.
+  # This is documented behavior — an operator choice: rollback means "put back
+  # what was there" (with duplicates cleaned up), not "re-apply the Apply
+  # pipeline's deny-first sort".
   local BACKUP_CONTENT
   BACKUP_CONTENT=$(cat "$BACKUP_FILE")
 
