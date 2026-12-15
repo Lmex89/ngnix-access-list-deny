@@ -211,6 +211,7 @@ Or every 30 minutes:
 
 ## See also
 
+- [docs/CODING_STANDARDS.md](docs/CODING_STANDARDS.md) — coding conventions, style rules, and quality checks
 - [GLOSSARY.md](GLOSSARY.md) — canonical domain vocabulary (Blocklist, Apply, Unblock, Rollback, …)
 - [docs/adr/0001-append-only-deny-state.md](docs/adr/0001-append-only-deny-state.md) — why denies are append-only and revocation is manual
 - [SECURITY.md](SECURITY.md) — credentials management and best practices
