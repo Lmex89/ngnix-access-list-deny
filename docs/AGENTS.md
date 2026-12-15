@@ -6,13 +6,13 @@ no build system, no CI.
 
 ## This touches a live system
 
-- `ngnix.sh` and `main.sh` mutate a real NPM access list over the network. There is no
-  staging environment — treat any edit to `ngnix.sh` as production. Run the unit tests first:
+- `bin/ngnix.sh` and `bin/main.sh` mutate a real NPM access list over the network. There is no
+  staging environment — treat any edit to `bin/ngnix.sh` as production. Run the unit tests first:
   `python3 -m unittest tests/test_access_list.py`.
 - `--dry-run` is not side-effect free: it still authenticates, `GET`s the list, and writes
   a backup file. It only skips the final `PUT`.
 - `client_ips.txt` **is** the state. Every line in it becomes a `deny` rule on the next
-  `ngnix.sh` run. Add IPs there deliberately, never in bulk.
+  `bin/ngnix.sh` run. Add IPs there deliberately, never in bulk.
 - Removing a false positive = delete the line from `client_ips.txt`, then remove the rule
   in the NPM UI. The scripts only ever add denies; they never revoke them.
 - `client_ips.txt` is tracked in git even though `.gitignore` lists it (`gitignore` does not
@@ -22,13 +22,13 @@ no build system, no CI.
 
 | Action | Command |
 |--------|---------|
-| Full pipeline (scrape + apply) | `bash main.sh` |
-| Scrape IPs only | `bash logs_reader_access_list.sh` |
-| Scrape from a local file (no Docker) | `bash logs_reader_access_list.sh ./fixture.log` |
-| Preview pending denies | `bash ngnix.sh --dry-run` |
-| Apply denies from existing `client_ips.txt` | `bash ngnix.sh` |
-| Roll back latest backup | `bash rollback_access_list.sh` |
-| Roll back a specific backup | `bash rollback_access_list.sh access_list_2_YYYYMMDD_HHMMSS.json` |
+| Full pipeline (scrape + apply) | `bash bin/main.sh` |
+| Scrape IPs only | `bash bin/logs_reader_access_list.sh` |
+| Scrape from a local file (no Docker) | `bash bin/logs_reader_access_list.sh ./fixture.log` |
+| Preview pending denies | `bash bin/ngnix.sh --dry-run` |
+| Apply denies from existing `client_ips.txt` | `bash bin/ngnix.sh` |
+| Roll back latest backup | `bash bin/rollback_access_list.sh` |
+| Roll back a specific backup | `bash bin/rollback_access_list.sh access_list_2_YYYYMMDD_HHMMSS.json` |
 | Run unit tests (Python, mock HTTP server) | `python3 -m unittest tests/test_access_list.py` |
 
 Tests cover all three pipeline stages against a local mock HTTP server: Apply
@@ -42,7 +42,7 @@ timeout, unreachable server; each must fail loudly, leave a status record, and n
 Verification (no CI exists, `shellcheck` is **not** installed):
 
 ```bash
-bash -n main.sh ngnix.sh rollback_access_list.sh logs_reader_access_list.sh
+bash -n bin/main.sh bin/ngnix.sh bin/rollback_access_list.sh bin/logs_reader_access_list.sh
 ```
 
 To exercise scraping without Docker or NPM, point the reader at a fixture containing lines
@@ -51,7 +51,7 @@ temp copy of the repo if you must not pollute it.
 
 ## How the pieces fit
 
-- `main.sh` → `logs_reader_access_list.sh`, then `ngnix.sh`. Both child failures abort the
+- `bin/main.sh` → `bin/logs_reader_access_list.sh`, then `bin/ngnix.sh`. Both child failures abort the
   pipeline and are recorded in `pipeline_status.log`.
 - Reader: `docker exec … grep -iE "$FILTER_PATTERN" "$DOCKER_CONTAINER_LOG" | tail -n "$LINES_TO_READ"`
   → overwrites `logs.txt` → extracts `[Client <ipv4>]` → validates octets → appends new IPs.
@@ -61,7 +61,7 @@ temp copy of the repo if you must not pollute it.
   passwords (the API never returns them) and always re-adds `allow all`; it dedupes clients
   by `directive|address`. Dropping either behavior can lock you out or wipe basic-auth users.
   It also pins `PATH` to standard system dirs via `lib/npm_client.sh` (sourced by both
-  `ngnix.sh` and `rollback_access_list.sh`), which is what makes them cron-safe
+  `bin/ngnix.sh` and `bin/rollback_access_list.sh`), which is what makes them cron-safe
   (the reader does **not** pin PATH).
 - Rollback: restores a backup via `PUT` with password-blanking, `allow all` preservation,
   and dedupe (via the shared payload module); preserves backup order (no deny-first sort).
@@ -74,12 +74,13 @@ temp copy of the repo if you must not pollute it.
   records for Apply **and** Rollback, including curl failures), `payload_builder.sh`.
   `api_request` resets `HTTP_CODE`/`BODY` every call and logs curl failures; callers must
   propagate failure (`|| return 1` / `|| exit 1`), never rely on `set -e` inside `$(…)`.
-- Each script resolves its own `SCRIPT_DIR`, so cwd never matters, and each loads `.env`
+- Each script resolves its own `SCRIPT_DIR`, then uses `SCRIPT_DIR/..` to reach the repo root
+  for `lib/`, `.env`, `client_ips.txt`, etc. Cwd never matters, and each loads `.env`
   from the repo root with the hand-rolled `load_env_file` in `lib/env.sh` — **not** `source`.
   So no shell expansion in `.env` values. Adding a new required variable means adding it to
-  that script's `init_env "$SCRIPT_DIR" VAR…` call.
+  that script's `init_env "$REPO_ROOT" VAR…` call.
   - Reader requires: `DOCKER_CONTAINER_NAME`, `DOCKER_CONTAINER_LOG`, `FILTER_PATTERN`, `LINES_TO_READ`
-  - `ngnix.sh` / rollback require: `NPM_URL`, `NPM_EMAIL`, `NPM_PASSWORD`, `ACCESS_LIST_ID`
+  - `bin/ngnix.sh` / rollback require: `NPM_URL`, `NPM_EMAIL`, `NPM_PASSWORD`, `ACCESS_LIST_ID`
 - `.env` parsing is strict: every non-blank, non-comment line must be `KEY=VALUE`. Anything else
   (stray text, an `export KEY=…` prefix) aborts the script with `Malformed line`. Check for such
   lines before deploying: they used to be skipped silently and now break the cron run.
@@ -100,8 +101,8 @@ Runtime artifacts (gitignored, can grow huge) and unrelated tracked files:
 
 ## Naming quirk
 
-`ngnix.sh` (misspelled) is the real, canonical filename. `main.sh` probes for `nignix.sh`
-first, then `ngnix.sh`, so both work — don't "fix" the typo without updating `main.sh`.
+`bin/ngnix.sh` (misspelled) is the real, canonical filename. `bin/main.sh` probes for `nignix.sh`
+first, then `ngnix.sh`, so both work — don't "fix" the typo without updating `bin/main.sh`.
 
 ## Codegraph
 
@@ -116,7 +117,7 @@ index before using `codegraph_explore`.
 
 ## See also
 
-`README.md` documents every env var and cron setup. `CHECKLIST.md` tracks planned hardening —
+`docs/README.md` documents every env var and cron setup. `docs/CHECKLIST.md` tracks planned hardening —
 check it for current status, as some items (like API tests) are now implemented.
 `SQLITE_MIGRATION_PLAN.md` proposes replacing `client_ips.txt` with SQLite — **not implemented**
 (no `schema.sql`, `migrate.sh`, or `blocked_ips.db` exist); the text file is still the state.

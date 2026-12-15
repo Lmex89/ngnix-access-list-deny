@@ -11,9 +11,9 @@ from pathlib import Path
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-SCRIPT = REPO_ROOT / "ngnix.sh"
-ROLLBACK_SCRIPT = REPO_ROOT / "rollback_access_list.sh"
-SCRAPE_SCRIPT = REPO_ROOT / "logs_reader_access_list.sh"
+SCRIPT = REPO_ROOT / "bin" / "ngnix.sh"
+ROLLBACK_SCRIPT = REPO_ROOT / "bin" / "rollback_access_list.sh"
+SCRAPE_SCRIPT = REPO_ROOT / "bin" / "logs_reader_access_list.sh"
 
 
 class FailurePathsMixin:
@@ -76,8 +76,10 @@ class AccessListUpdateTest(FailurePathsMixin, unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.directory = Path(self.temp.name)
-        shutil.copy(SCRIPT, self.directory / "ngnix.sh")
-        shutil.copytree(SCRIPT.parent / "lib", self.directory / "lib")
+        bin_dir = self.directory / "bin"
+        bin_dir.mkdir()
+        shutil.copy(SCRIPT, bin_dir / "ngnix.sh")
+        shutil.copytree(REPO_ROOT / "lib", self.directory / "lib")
         self.current = {
             "name": "block-up",
             "satisfy_any": True,
@@ -152,7 +154,7 @@ class AccessListUpdateTest(FailurePathsMixin, unittest.TestCase):
     def run_script(self, env_extra=None):
         (self.directory / "client_ips.txt").write_text("198.51.100.1\n")
         return subprocess.run(
-            ["bash", str(self.directory / "ngnix.sh")],
+            ["bash", str(self.directory / "bin" / "ngnix.sh")],
             capture_output=True, text=True, timeout=20,
             env={**os.environ, **(env_extra or {})},
         )
@@ -164,7 +166,7 @@ class AccessListUpdateTest(FailurePathsMixin, unittest.TestCase):
     def run_update(self, ips, *args):
         (self.directory / "client_ips.txt").write_text(ips)
         subprocess.run(
-            ["bash", str(self.directory / "ngnix.sh"), *args],
+            ["bash", str(self.directory / "bin" / "ngnix.sh"), *args],
             check=True, capture_output=True, text=True, timeout=10,
         )
 
@@ -255,7 +257,7 @@ class AccessListUpdateTest(FailurePathsMixin, unittest.TestCase):
         self.current["clients"] = [{"directive": "deny", "address": "203.0.113.7"}]
         (self.directory / "client_ips.txt").write_text("198.51.100.1\n")
         preview = subprocess.run(
-            ["bash", str(self.directory / "ngnix.sh"), "--dry-run"],
+            ["bash", str(self.directory / "bin" / "ngnix.sh"), "--dry-run"],
             check=True, capture_output=True, text=True, timeout=10,
         )
         self.assertEqual(self.updates, [])
@@ -271,7 +273,7 @@ class AccessListUpdateTest(FailurePathsMixin, unittest.TestCase):
         )
         self.assertEqual(payload["items"], [{"username": "test-user", "password": ""}])
         subprocess.run(
-            ["bash", str(self.directory / "ngnix.sh")],
+            ["bash", str(self.directory / "bin" / "ngnix.sh")],
             check=True, capture_output=True, text=True, timeout=10,
         )
         self.assertEqual(len(self.updates), 1)
@@ -284,13 +286,15 @@ class RollbackTest(FailurePathsMixin, unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.directory = Path(self.temp.name)
-        shutil.copy(ROLLBACK_SCRIPT, self.directory / "rollback_access_list.sh")
+        bin_dir = self.directory / "bin"
+        bin_dir.mkdir()
+        shutil.copy(ROLLBACK_SCRIPT, bin_dir / "rollback_access_list.sh")
         lib_dir = self.directory / "lib"
         lib_dir.mkdir()
-        shutil.copy(ROLLBACK_SCRIPT.parent / "lib" / "npm_client.sh", lib_dir / "npm_client.sh")
-        shutil.copy(ROLLBACK_SCRIPT.parent / "lib" / "env.sh", lib_dir / "env.sh")
-        shutil.copy(ROLLBACK_SCRIPT.parent / "lib" / "payload_builder.sh", lib_dir / "payload_builder.sh")
-        shutil.copy(ROLLBACK_SCRIPT.parent / "lib" / "env.sh", lib_dir / "env.sh")
+        shutil.copy(REPO_ROOT / "lib" / "npm_client.sh", lib_dir / "npm_client.sh")
+        shutil.copy(REPO_ROOT / "lib" / "env.sh", lib_dir / "env.sh")
+        shutil.copy(REPO_ROOT / "lib" / "payload_builder.sh", lib_dir / "payload_builder.sh")
+        shutil.copy(REPO_ROOT / "lib" / "env.sh", lib_dir / "env.sh")
 
         self.backup_fixture = {
             "name": "block-up",
@@ -384,7 +388,7 @@ class RollbackTest(FailurePathsMixin, unittest.TestCase):
 
     def run_script(self, env_extra=None):
         return subprocess.run(
-            ["bash", str(self.directory / "rollback_access_list.sh")],
+            ["bash", str(self.directory / "bin" / "rollback_access_list.sh")],
             capture_output=True, text=True, timeout=20,
             env={**os.environ, **(env_extra or {})},
         )
@@ -395,7 +399,7 @@ class RollbackTest(FailurePathsMixin, unittest.TestCase):
 
     def run_rollback(self, *args):
         return subprocess.run(
-            ["bash", str(self.directory / "rollback_access_list.sh"), *args],
+            ["bash", str(self.directory / "bin" / "rollback_access_list.sh"), *args],
             capture_output=True, text=True, timeout=10,
         )
 
@@ -501,9 +505,11 @@ class ScrapeTest(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.directory = Path(self.temp.name)
-        shutil.copy(SCRAPE_SCRIPT, self.directory / "logs_reader_access_list.sh")
+        bin_dir = self.directory / "bin"
+        bin_dir.mkdir()
+        shutil.copy(SCRAPE_SCRIPT, bin_dir / "logs_reader_access_list.sh")
         (self.directory / "lib").mkdir()
-        shutil.copy(SCRAPE_SCRIPT.parent / "lib" / "env.sh", self.directory / "lib" / "env.sh")
+        shutil.copy(REPO_ROOT / "lib" / "env.sh", self.directory / "lib" / "env.sh")
         self.addCleanup(self.temp.cleanup)
 
         (self.directory / ".env").write_text(
@@ -515,7 +521,7 @@ class ScrapeTest(unittest.TestCase):
 
     def run_scrape(self, *args):
         return subprocess.run(
-            ["bash", str(self.directory / "logs_reader_access_list.sh"), *args],
+            ["bash", str(self.directory / "bin" / "logs_reader_access_list.sh"), *args],
             capture_output=True, text=True, timeout=10,
         )
 
@@ -683,14 +689,16 @@ class ScriptConfigFailureTest(unittest.TestCase):
     def run_script(self, script, libs, env_text):
         with tempfile.TemporaryDirectory() as temp:
             directory = Path(temp)
-            shutil.copy(script, directory / script.name)
+            bin_dir = directory / "bin"
+            bin_dir.mkdir()
+            shutil.copy(script, bin_dir / script.name)
             (directory / "lib").mkdir()
             for lib in libs:
                 shutil.copy(REPO_ROOT / lib, directory / lib)
             if env_text is not None:
                 (directory / ".env").write_text(env_text)
             return subprocess.run(
-                ["bash", str(directory / script.name)],
+                ["bash", str(bin_dir / script.name)],
                 capture_output=True, text=True, timeout=10,
             )
 

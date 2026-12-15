@@ -3,10 +3,11 @@ set -Eeuo pipefail
 trap 'echo "ERROR: $(basename "$0") failed at line $LINENO" >&2' ERR
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
-source "$SCRIPT_DIR/lib/npm_client.sh"
+source "$REPO_ROOT/lib/npm_client.sh"
 
-export STATUS_LOG="$SCRIPT_DIR/pipeline_status.log"
+export STATUS_LOG="$REPO_ROOT/pipeline_status.log"
 
 log_reader_script="$SCRIPT_DIR/logs_reader_access_list.sh"
 

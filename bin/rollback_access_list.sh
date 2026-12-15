@@ -6,16 +6,17 @@ trap 'echo "ERROR: $(basename "$0") failed at line $LINENO" >&2' ERR
 # Source shared modules, load .env, validate required variables
 # ---------------------------------------------------------------------------
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-source "$SCRIPT_DIR/lib/npm_client.sh"
-source "$SCRIPT_DIR/lib/env.sh"
-source "$SCRIPT_DIR/lib/payload_builder.sh"
-init_env "$SCRIPT_DIR" NPM_URL NPM_EMAIL NPM_PASSWORD ACCESS_LIST_ID
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+source "$REPO_ROOT/lib/npm_client.sh"
+source "$REPO_ROOT/lib/env.sh"
+source "$REPO_ROOT/lib/payload_builder.sh"
+init_env "$REPO_ROOT" NPM_URL NPM_EMAIL NPM_PASSWORD ACCESS_LIST_ID
 
 # ---------------------------------------------------------------------------
 # Script-specific paths
 # ---------------------------------------------------------------------------
-BACKUP_DIR="$SCRIPT_DIR/access_list_backups"
-STATUS_LOG="$SCRIPT_DIR/pipeline_status.log"
+BACKUP_DIR="$REPO_ROOT/access_list_backups"
+STATUS_LOG="$REPO_ROOT/pipeline_status.log"
 
 # ---------------------------------------------------------------------------
 # Helpers

@@ -7,8 +7,9 @@ trap 'echo "ERROR: $(basename "$0") failed at line $LINENO" >&2' ERR
 # Load .env and validate required variables (shared loader; no PATH pinning)
 # ---------------------------------------------------------------------------
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-source "$SCRIPT_DIR/lib/env.sh"
-init_env "$SCRIPT_DIR" DOCKER_CONTAINER_NAME DOCKER_CONTAINER_LOG FILTER_PATTERN LINES_TO_READ
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+source "$REPO_ROOT/lib/env.sh"
+init_env "$REPO_ROOT" DOCKER_CONTAINER_NAME DOCKER_CONTAINER_LOG FILTER_PATTERN LINES_TO_READ
 
 # ---------------------------------------------------------------------------
 # Dependency checks
@@ -26,9 +27,8 @@ check_dependencies() {
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
-script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-output_file="$script_dir/logs.txt"
-ip_file="$script_dir/client_ips.txt"
+output_file="$REPO_ROOT/logs.txt"
+ip_file="$REPO_ROOT/client_ips.txt"
 
 print_usage() {
   echo "Usage: $(basename "$0") [log_file]"

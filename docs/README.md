@@ -9,7 +9,7 @@ Automates deny-list updates in Nginx Proxy Manager using suspicious IPs extracte
 ```bash
 cp .env.example .env          # Copy config template
 nano .env                      # Edit with real credentials and container info
-bash main.sh                  # Run: extract IPs, apply deny rules
+bash bin/main.sh              # Run: extract IPs, apply deny rules
 ```
 
 Your Nginx Proxy Manager access list is now updated with new deny rules and fully backed up.
@@ -27,10 +27,10 @@ Your Nginx Proxy Manager access list is now updated with new deny rules and full
 
 | File | Purpose |
 |------|----------|
-| `logs_reader_access_list.sh` | Extract unique IPs from Docker logs matching filter pattern; append new ones to `client_ips.txt` |
-| `ngnix.sh` | Update Nginx Proxy Manager access list with deny rules for all IPs in `client_ips.txt` |
-| `main.sh` | Orchestrator: runs log extract, then access-list update; logs status to `pipeline_status.log` |
-| `rollback_access_list.sh` | Restore access list to a previous backup; saves safety snapshot before restoring |
+| `bin/logs_reader_access_list.sh` | Extract unique IPs from Docker logs matching filter pattern; append new ones to `client_ips.txt` |
+| `bin/ngnix.sh` | Update Nginx Proxy Manager access list with deny rules for all IPs in `client_ips.txt` |
+| `bin/main.sh` | Orchestrator: runs log extract, then access-list update; logs status to `pipeline_status.log` |
+| `bin/rollback_access_list.sh` | Restore access list to a previous backup; saves safety snapshot before restoring |
 | `client_ips.txt` | Persistent, growing list of all extracted IPs; manually edit to remove or add IPs |
 | `access_list_backups/` | Auto-created backups as JSON; named `access_list_2_YYYYMMDD_HHMMSS.json` |
 
@@ -59,7 +59,7 @@ Your Nginx Proxy Manager access list is now updated with new deny rules and full
 3. **Optional — make scripts executable**:
 
    ```bash
-   chmod +x logs_reader_access_list.sh ngnix.sh main.sh rollback_access_list.sh
+   chmod +x bin/logs_reader_access_list.sh bin/ngnix.sh bin/main.sh bin/rollback_access_list.sh
    ```
 
 ## Configuration (`.env`)
@@ -96,7 +96,7 @@ aborts with a clear error.
 ### Full pipeline (recommended)
 
 ```bash
-bash main.sh
+bash bin/main.sh
 ```
 
 Extracts IPs from logs, applies deny rules, logs status to `pipeline_status.log`, and creates backup.
@@ -106,13 +106,13 @@ Extracts IPs from logs, applies deny rules, logs status to `pipeline_status.log`
 Run only log extraction:
 
 ```bash
-bash logs_reader_access_list.sh
+bash bin/logs_reader_access_list.sh
 ```
 
 Preview planned deny rules without applying them (dry-run):
 
 ```bash
-bash ngnix.sh --dry-run
+bash bin/ngnix.sh --dry-run
 ```
 
 `--dry-run` prints the exact PUT payload as JSON to stdout (banners stay on stderr).
@@ -120,7 +120,7 @@ bash ngnix.sh --dry-run
 Apply deny rules without running the reader (uses existing `client_ips.txt`):
 
 ```bash
-bash ngnix.sh
+bash bin/ngnix.sh
 ```
 
 ### Testing & local files
@@ -128,7 +128,7 @@ bash ngnix.sh
 Test extraction against a local log file instead of Docker:
 
 ```bash
-bash logs_reader_access_list.sh ./path/to/my_logs.txt
+bash bin/logs_reader_access_list.sh ./path/to/my_logs.txt
 ```
 
 This prints extracted IPs to stdout without modifying `client_ips.txt` unless new IPs are found.
@@ -138,25 +138,25 @@ This prints extracted IPs to stdout without modifying `client_ips.txt` unless ne
 Restore from latest backup:
 
 ```bash
-bash rollback_access_list.sh
+bash bin/rollback_access_list.sh
 ```
 
 Restore from specific backup by filename:
 
 ```bash
-bash rollback_access_list.sh access_list_2_20260410_121530.json
+bash bin/rollback_access_list.sh access_list_2_20260410_121530.json
 ```
 
 Or by full path:
 
 ```bash
-bash rollback_access_list.sh ./access_list_backups/access_list_2_20260410_121530.json
+bash bin/rollback_access_list.sh ./access_list_backups/access_list_2_20260410_121530.json
 ```
 
 ## Backups & safety
 
-- **Auto-backup on update**: Every time `ngnix.sh` runs, it saves the full current access list to `access_list_backups/` with timestamp.
-- **Safety backup before restore**: When `rollback_access_list.sh` runs, it saves current state before restoring from backup.
+- **Auto-backup on update**: Every time `bin/ngnix.sh` runs, it saves the full current access list to `access_list_backups/` with timestamp.
+- **Safety backup before restore**: When `bin/rollback_access_list.sh` runs, it saves current state before restoring from backup.
 - **Default restore target**: With no argument, rollback restores the newest Apply backup. `*_before_rollback_*` safety snapshots are skipped; pass one explicitly to restore it. Rollback also dedupes rules and blanks passwords.
 - **Rule order on restore**: Rollback restores the backup's original order. Older backups may put allow rules before deny rules; check the order after restoring.
 - **Backup format**: Plain JSON, human-readable, includes all rules, items, and metadata.
@@ -168,24 +168,24 @@ To automatically extract and update deny rules every hour:
 
 ```bash
 # Run `crontab -e` and add:
-0 * * * * cd /path/to/scripts && bash main.sh >> logs/main.log 2>&1
+0 * * * * cd /path/to/scripts && bash bin/main.sh >> logs/main.log 2>&1
 ```
 
 Or every 30 minutes:
 
 ```bash
-*/30 * * * * cd /path/to/scripts && bash main.sh >> logs/main.log 2>&1
+*/30 * * * * cd /path/to/scripts && bash bin/main.sh >> logs/main.log 2>&1
 ```
 
 ## Important notes
 
 - **Git safety**: `.env` is in `.gitignore` — never commit credentials. Use `.env.example` for documentation.
 - **IP list grows**: `client_ips.txt` is persistent and never auto-cleaned. Removing a false positive takes two manual steps: delete the line from `client_ips.txt` **and** delete the rule in the NPM UI. Rollback alone does not unblock — the next run re-adds any deny whose IP is still listed.
-- **Script names**: `main.sh` gracefully handles both `nignix.sh` and `ngnix.sh` naming for compatibility.
+- **Script names**: `bin/main.sh` gracefully handles both `nignix.sh` and `ngnix.sh` naming for compatibility.
 - **Allow-all rule**: Scripts automatically preserve an `allow all` rule in the access list to prevent lockout.
-- **Status log**: `main.sh`, `ngnix.sh` and `rollback_access_list.sh` write timestamped events (including curl/HTTP failures) to `pipeline_status.log` for monitoring.
+- **Status log**: `bin/main.sh`, `bin/ngnix.sh` and `bin/rollback_access_list.sh` write timestamped events (including curl/HTTP failures) to `pipeline_status.log` for monitoring.
 - **Timeouts**: NPM requests use a 10s connect / 30s total timeout; override with `NPM_CONNECT_TIMEOUT` / `NPM_MAX_TIME`.
-- **Dry-run**: Use `ngnix.sh --dry-run` to preview changes before applying them to your access list.
+- **Dry-run**: Use `bin/ngnix.sh --dry-run` to preview changes before applying them to your access list.
 - **Strict error handling**: All scripts fail on unset variables, pipeline errors (`set -Eeuo pipefail`), and catch API HTTP errors (4xx/5xx) explicitly.
 
 ## Troubleshooting
