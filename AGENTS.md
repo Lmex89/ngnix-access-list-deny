@@ -31,6 +31,9 @@ no build system, no CI.
 | Roll back a specific backup | `bash rollback_access_list.sh access_list_2_YYYYMMDD_HHMMSS.json` |
 | Run unit tests (Python, mock HTTP server) | `python3 -m unittest tests/test_access_list.py` |
 
+Tests cover `ngnix.sh` only (deny ordering, allow-all preservation, dry-run) against a local
+mock HTTP server — the reader and rollback scripts have **no** tests.
+
 Verification (no CI exists, `shellcheck` is **not** installed):
 
 ```bash
@@ -52,7 +55,10 @@ temp copy of the repo if you must not pollute it.
   diff against existing `deny` entries → `PUT`. The payload rebuilds `items` with blanked
   passwords (the API never returns them) and always re-adds `allow all`; it dedupes clients
   by `directive|address`. Dropping either behavior can lock you out or wipe basic-auth users.
-  It also pins `PATH` to standard system dirs at the top, which is what makes it cron-safe.
+  It also pins `PATH` to standard system dirs at the top, which is what makes it cron-safe
+  (the reader and rollback do **not** pin PATH).
+- Rollback: restores a backup via `PUT` with the same password-blanking and `allow all`
+  safeguards, and first saves the current state as `…_before_rollback_<ts>.json`. No dry-run.
 - Each script resolves its own `SCRIPT_DIR`, so cwd never matters, and each loads `.env`
   from the repo root with a hand-rolled `load_env_file` loop — **not** `source`. So no shell
   expansion in `.env` values. Adding a new required variable means adding it to the
@@ -62,15 +68,16 @@ temp copy of the repo if you must not pollute it.
 
 ## Do not read or glob these
 
-Runtime artifacts, gitignored, huge:
+Runtime artifacts (gitignored, can grow huge) and unrelated tracked files:
 
-- `pipeline_cron.log` — ~854 MB. Never `cat`/`grep` it. `tail -n 50` at most.
+- `pipeline_cron.log` — grows unbounded between truncations. Never `cat`/`grep` it.
+  `tail -n 50` at most.
 - `pipeline_status.log` — multi-MB; `tail -n 20` is enough.
-- `access_list_backups/` — ~11,000 files. Never `ls`/glob it; list with a narrow
+- `access_list_backups/` — tens of thousands of files. Never `ls`/glob it; list with a narrow
   `access_list_${ACCESS_LIST_ID}_*.json` pattern or `find … | sort | tail -1`.
 - `logs.txt` — overwritten on every no-arg reader run; don't edit it by hand.
-- `.agents/` and `skills-lock.json` — untracked third-party skill installs, unrelated to the
-  automation.
+- `.agents/`, `.claude/skills/`, `skills-lock.json` — third-party skill installs, **tracked in
+  git** but unrelated to the automation. Leave them out of pipeline changes.
 
 ## Naming quirk
 
@@ -79,9 +86,11 @@ first, then `ngnix.sh`, so both work — don't "fix" the typo without updating `
 
 ## Codegraph
 
-This repo has a `.codegraph/` index. Use `codegraph_explore` BEFORE reading files with `Read`
-or searching with `Grep` — it returns verbatim source with call paths and blast radius in one
-call. The older `codegraph_search_semantic` / `codegraph_find_symbol` names no longer exist.
+This repo has a `.codegraph/` index. `codegraph_explore` is **mandatory** before `Read`/`Grep`
+for any code question — one call returns verbatim source with call paths and blast radius.
+Fall back to `Read`/`Grep` only when codegraph cannot serve the query: non-indexed files
+(configs, docs), empty results, or tool errors. The older `codegraph_search_semantic` /
+`codegraph_find_symbol` names no longer exist.
 
 If you start a worktree or temporary directory, run `codegraph init` there first to build the
 index before using `codegraph_explore`.
@@ -90,6 +99,8 @@ index before using `codegraph_explore`.
 
 `README.md` documents every env var and cron setup. `CHECKLIST.md` tracks planned hardening —
 check it for current status, as some items (like API tests) are now implemented.
+`SQLITE_MIGRATION_PLAN.md` proposes replacing `client_ips.txt` with SQLite — **not implemented**
+(no `schema.sql`, `migrate.sh`, or `blocked_ips.db` exist); the text file is still the state.
 
 ## Agent skills
 
@@ -99,4 +110,5 @@ GitHub Issues for `Lmex89/ngnix-access-list-deny`. See `docs/agents/issue-tracke
 
 ### Domain docs
 
-Single-context: `GLOSSARY.md` and `docs/adr/` at the repo root. See `docs/agents/domain.md`.
+Convention in `docs/agents/domain.md`: `GLOSSARY.md` / `docs/adr/` are created lazily and may
+not exist yet — if absent, proceed silently per that doc.
