@@ -9,6 +9,7 @@ trap 'echo "ERROR: $(basename "$0") failed at line $LINENO" >&2' ERR
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 source "$REPO_ROOT/lib/env.sh"
+source "$REPO_ROOT/lib/ipv4_validator.sh"
 init_env "$REPO_ROOT" DOCKER_CONTAINER_NAME DOCKER_CONTAINER_LOG FILTER_PATTERN LINES_TO_READ
 
 # ---------------------------------------------------------------------------
@@ -36,23 +37,6 @@ ip_file="$REPO_ROOT/client_ips.txt"
 print_usage() {
   echo "Usage: $(basename "$0") [log_file]"
   echo "Without a file, the script refreshes logs.txt from Docker, prints unique client IPs, and appends new ones to client_ips.txt."
-}
-
-# Validate that a string is a well-formed IPv4 address (basic octet range check).
-validate_ipv4() {
-  local ip="$1"
-  if [[ ! "$ip" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then
-    return 1
-  fi
-  local IFS='.'
-  # shellcheck disable=SC2206
-  local octets=($ip)
-  for octet in "${octets[@]}"; do
-    if ((octet > 255)); then
-      return 1
-    fi
-  done
-  return 0
 }
 
 # ---------------------------------------------------------------------------
