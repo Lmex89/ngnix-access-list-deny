@@ -4,13 +4,12 @@ set -Eeuo pipefail
 trap 'echo "ERROR: $(basename "$0") failed at line $LINENO" >&2' ERR
 
 # ---------------------------------------------------------------------------
-# Load .env and validate required variables (shared loader; no PATH pinning)
+# Load .env (shared loader; no PATH pinning)
 # ---------------------------------------------------------------------------
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 source "$REPO_ROOT/lib/env.sh"
 source "$REPO_ROOT/lib/ipv4_validator.sh"
-init_env "$REPO_ROOT" DOCKER_CONTAINER_NAME DOCKER_CONTAINER_LOG FILTER_PATTERN LINES_TO_READ
 
 # ---------------------------------------------------------------------------
 # Dependency checks
@@ -40,6 +39,42 @@ print_usage() {
 }
 
 # ---------------------------------------------------------------------------
+# Fetch adapters
+# ---------------------------------------------------------------------------
+fetch_from_docker() {
+  # Run grep inside Docker container. Capture output and exit code separately
+  # so we can distinguish grep exit 1 (no matches) from docker failure.
+  local grep_output
+  local grep_exit=0
+  
+  grep_output=$(docker exec "${DOCKER_CONTAINER_NAME}" bash -c "grep -hiE '${FILTER_PATTERN}' ${DOCKER_CONTAINER_LOG} 2>/dev/null" 2>/dev/null) || grep_exit=$?
+  
+  # grep exit 1 = no matches (not an error)
+  if [[ $grep_exit -eq 1 ]]; then
+    grep_output=""
+  elif [[ $grep_exit -gt 1 ]]; then
+    # grep error or docker exec failure
+    echo "Failed to read logs from container: ${DOCKER_CONTAINER_NAME}" >&2
+    return 1
+  fi
+  
+  # Write output to file (tail handles empty input gracefully)
+  echo "$grep_output" | tail -n "${LINES_TO_READ}" >"$output_file"
+  return 0
+}
+
+fetch_from_file() {
+  local input_file="$1"
+  if [[ ! -f "$input_file" ]]; then
+    echo "Log file not found: $input_file" >&2
+    return 1
+  fi
+  # File mode: just copy to output_file for consistent processing
+  cp "$input_file" "$output_file"
+  return 0
+}
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 main() {
@@ -51,21 +86,29 @@ main() {
   fi
 
   local input_file
+  local use_docker=true
 
   if [[ $# -gt 0 ]]; then
+    # File mode: only require FILTER_PATTERN and LINES_TO_READ
+    init_env "$REPO_ROOT" FILTER_PATTERN LINES_TO_READ
     input_file="$1"
+    use_docker=false
   else
-    # shellcheck disable=SC2154
-    if ! docker exec "${DOCKER_CONTAINER_NAME}" bash -c "grep -hiE '${FILTER_PATTERN}' ${DOCKER_CONTAINER_LOG} 2>/dev/null" | tail -n "${LINES_TO_READ}" >"$output_file"; then
-      echo "Failed to read logs from container: ${DOCKER_CONTAINER_NAME}" >&2
+    # Docker mode: require all Docker vars
+    init_env "$REPO_ROOT" DOCKER_CONTAINER_NAME DOCKER_CONTAINER_LOG FILTER_PATTERN LINES_TO_READ
+    use_docker=true
+  fi
+
+  # Fetch logs using appropriate adapter
+  if [[ "$use_docker" == true ]]; then
+    if ! fetch_from_docker; then
       exit 1
     fi
     input_file="$output_file"
-  fi
-
-  if [[ ! -f "$input_file" ]]; then
-    echo "Log file not found: $input_file" >&2
-    exit 1
+  else
+    if ! fetch_from_file "$input_file"; then
+      exit 1
+    fi
   fi
 
   if [[ ! -f "$ip_file" ]]; then

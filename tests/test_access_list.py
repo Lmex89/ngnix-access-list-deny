@@ -780,6 +780,123 @@ class ScrapeTest(unittest.TestCase):
         self.assertEqual(len(ips), 2)
         self.assertNotIn("999.999.999.999", ips)
 
+    # --- Ticket #11: Adapter seam, zero-match handling, conditional env ---
+
+    def test_zero_match_fixture_does_not_abort(self):
+        # Fixture with no [Client ...] lines → exit 0, empty client_ips.txt.
+        # grep exit 1 (no matches) must not abort the pipeline under pipefail.
+        fixture = self.directory / "fixture.log"
+        fixture.write_text(
+            "2026-01-01 some log line\n"
+            "another normal line\n"
+            "no client IPs here at all\n"
+        )
+
+        result = self.run_scrape(str(fixture))
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+
+        ip_file = self.directory / "client_ips.txt"
+        # client_ips.txt may or may not exist; if it does, it must be empty.
+        if ip_file.exists():
+            ips = ip_file.read_text().strip()
+            self.assertEqual(ips, "")
+
+    def test_file_mode_without_docker_vars(self):
+        # .env without Docker vars, file argument → works.
+        # File mode must not demand DOCKER_CONTAINER_NAME or DOCKER_CONTAINER_LOG.
+        (self.directory / ".env").write_text(
+            "FILTER_PATTERN=denied\n"
+            "LINES_TO_READ=1000\n"
+        )
+
+        fixture = self.directory / "fixture.log"
+        fixture.write_text("[Client 203.0.113.5] denied\n")
+
+        result = self.run_scrape(str(fixture))
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+
+        ip_file = self.directory / "client_ips.txt"
+        self.assertTrue(ip_file.exists())
+        ips = ip_file.read_text().strip().splitlines()
+        self.assertIn("203.0.113.5", ips)
+
+    def test_docker_adapter_fake_docker(self):
+        # Fake docker on PATH, no file arg → exercises Docker branch.
+        # The fake docker prints fixture log lines to stdout.
+        fake_bin = self.directory / "fake_bin"
+        fake_bin.mkdir()
+        fake_docker = fake_bin / "docker"
+        fake_docker.write_text(
+            "#!/usr/bin/env bash\n"
+            "# Fake docker: ignore args, print fixture log lines\n"
+            "echo '[Client 10.0.0.1] denied'\n"
+            "echo '[Client 10.0.0.2] denied'\n"
+            "exit 0\n"
+        )
+        fake_docker.chmod(0o755)
+
+        env = {**os.environ, "PATH": f"{fake_bin}:{os.environ['PATH']}"}
+        result = subprocess.run(
+            ["bash", str(self.directory / "bin" / "logs_reader_access_list.sh")],
+            capture_output=True, text=True, timeout=10,
+            env=env,
+        )
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+
+        ip_file = self.directory / "client_ips.txt"
+        self.assertTrue(ip_file.exists())
+        ips = ip_file.read_text().strip().splitlines()
+        self.assertIn("10.0.0.1", ips)
+        self.assertIn("10.0.0.2", ips)
+
+    def test_docker_failure_fails_loudly(self):
+        # Fake docker that exits 125 (daemon failure) → Scrape fails loudly.
+        # Exit 125 is docker's "cannot connect to daemon" code, distinct from grep exit 1.
+        fake_bin = self.directory / "fake_bin"
+        fake_bin.mkdir()
+        fake_docker = fake_bin / "docker"
+        fake_docker.write_text(
+            "#!/usr/bin/env bash\n"
+            "echo 'Error: Cannot connect to Docker daemon' >&2\n"
+            "exit 125\n"
+        )
+        fake_docker.chmod(0o755)
+
+        env = {**os.environ, "PATH": f"{fake_bin}:{os.environ['PATH']}"}
+        result = subprocess.run(
+            ["bash", str(self.directory / "bin" / "logs_reader_access_list.sh")],
+            capture_output=True, text=True, timeout=10,
+            env=env,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Failed to read logs from container", result.stderr)
+
+    def test_docker_zero_matches_does_not_abort(self):
+        # Docker mode: grep finds no matches (exit 1) → must not abort pipeline.
+        # docker exec returns grep's exit code, so fake docker exits 1.
+        fake_bin = self.directory / "fake_bin"
+        fake_bin.mkdir()
+        fake_docker = fake_bin / "docker"
+        fake_docker.write_text(
+            "#!/usr/bin/env bash\n"
+            "# Fake docker: simulate grep finding no matches (exit 1)\n"
+            "exit 1\n"
+        )
+        fake_docker.chmod(0o755)
+
+        env = {**os.environ, "PATH": f"{fake_bin}:{os.environ['PATH']}"}
+        result = subprocess.run(
+            ["bash", str(self.directory / "bin" / "logs_reader_access_list.sh")],
+            capture_output=True, text=True, timeout=10,
+            env=env,
+        )
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+
+        ip_file = self.directory / "client_ips.txt"
+        if ip_file.exists():
+            ips = ip_file.read_text().strip()
+            self.assertEqual(ips, "")
+
 
 class ConfigLoaderTest(unittest.TestCase):
     """Tests for lib/env.sh edge cases."""
