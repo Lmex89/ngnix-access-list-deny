@@ -1,25 +1,24 @@
 #!/usr/bin/env bash
+set -Eeuo pipefail
+trap 'echo "ERROR: $(basename "$0") failed at line $LINENO" >&2' ERR
 
-set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-log_reader_script="$script_dir/logs_reader_access_list.sh"
-status_log="$script_dir/pipeline_status.log"
+source "$SCRIPT_DIR/lib/npm_client.sh"
+
+export STATUS_LOG="$SCRIPT_DIR/pipeline_status.log"
+
+log_reader_script="$SCRIPT_DIR/logs_reader_access_list.sh"
 
 # Support both names in case of typo in existing files.
-if [[ -f "$script_dir/nignix.sh" ]]; then
-  nginx_script="$script_dir/nignix.sh"
-elif [[ -f "$script_dir/ngnix.sh" ]]; then
-  nginx_script="$script_dir/ngnix.sh"
+if [[ -f "$SCRIPT_DIR/nignix.sh" ]]; then
+  nginx_script="$SCRIPT_DIR/nignix.sh"
+elif [[ -f "$SCRIPT_DIR/ngnix.sh" ]]; then
+  nginx_script="$SCRIPT_DIR/ngnix.sh"
 else
-  echo "Could not find nignix.sh or ngnix.sh in $script_dir" >&2
+  echo "Could not find nignix.sh or ngnix.sh in $SCRIPT_DIR" >&2
   exit 1
 fi
-
-log_status() {
-  local message="$1"
-  printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$message" >> "$status_log"
-}
 
 if [[ ! -f "$log_reader_script" ]]; then
   echo "Missing script: $log_reader_script" >&2
@@ -44,4 +43,4 @@ else
 fi
 
 log_status "Pipeline completed successfully"
-echo "Pipeline finished successfully. Status saved to $status_log"
+echo "Pipeline finished successfully. Status saved to $STATUS_LOG"
