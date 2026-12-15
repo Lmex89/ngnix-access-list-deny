@@ -820,93 +820,82 @@ class ScrapeTest(unittest.TestCase):
         ips = ip_file.read_text().strip().splitlines()
         self.assertIn("203.0.113.5", ips)
 
-    def test_docker_adapter_fake_docker(self):
-        # Fake docker on PATH, no file arg → exercises Docker branch.
-        # The fake docker handles both 'container inspect' and 'exec' commands.
+    def run_scrape_with_fake_docker(self, inspect_script, exec_script):
+        # Fake docker on PATH; each argument is a bash snippet for that subcommand.
         fake_bin = self.directory / "fake_bin"
-        fake_bin.mkdir()
+        fake_bin.mkdir(exist_ok=True)
         fake_docker = fake_bin / "docker"
         fake_docker.write_text(
             "#!/usr/bin/env bash\n"
-            "# Fake docker: handle container inspect and exec\n"
-            "if [[ \"$1\" == \"container\" && \"$2\" == \"inspect\" ]]; then\n"
-            "  exit 0  # Container exists\n"
-            "elif [[ \"$1\" == \"exec\" ]]; then\n"
-            "  echo '[Client 10.0.0.1] denied'\n"
-            "  echo '[Client 10.0.0.2] denied'\n"
-            "  exit 0\n"
+            'if [[ "$1" == "container" && "$2" == "inspect" ]]; then\n'
+            f"  {inspect_script}\n"
+            'elif [[ "$1" == "exec" ]]; then\n'
+            f"  {exec_script}\n"
             "fi\n"
         )
         fake_docker.chmod(0o755)
-
         env = {**os.environ, "PATH": f"{fake_bin}:{os.environ['PATH']}"}
-        result = subprocess.run(
+        return subprocess.run(
             ["bash", str(self.directory / "bin" / "logs_reader_access_list.sh")],
             capture_output=True, text=True, timeout=10,
             env=env,
         )
-        self.assertEqual(result.returncode, 0, msg=result.stderr)
 
-        ip_file = self.directory / "client_ips.txt"
-        self.assertTrue(ip_file.exists())
-        ips = ip_file.read_text().strip().splitlines()
+    RUNNING = "echo true; exit 0"
+
+    def test_docker_adapter_fake_docker(self):
+        result = self.run_scrape_with_fake_docker(
+            self.RUNNING,
+            "echo '[Client 10.0.0.1] denied'; echo '[Client 10.0.0.2] denied'; exit 0",
+        )
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        ips = (self.directory / "client_ips.txt").read_text().strip().splitlines()
         self.assertIn("10.0.0.1", ips)
         self.assertIn("10.0.0.2", ips)
 
     def test_docker_failure_fails_loudly(self):
-        # Fake docker that fails 'container inspect' (container missing) → Scrape fails loudly.
-        # This tests the pre-flight check that distinguishes "container missing" from "grep no-match".
-        fake_bin = self.directory / "fake_bin"
-        fake_bin.mkdir()
-        fake_docker = fake_bin / "docker"
-        fake_docker.write_text(
-            "#!/usr/bin/env bash\n"
-            "# Fake docker: fail container inspect (container missing)\n"
-            "if [[ \"$1\" == \"container\" && \"$2\" == \"inspect\" ]]; then\n"
-            "  echo 'Error: No such container' >&2\n"
-            "  exit 1\n"
-            "fi\n"
-        )
-        fake_docker.chmod(0o755)
-
-        env = {**os.environ, "PATH": f"{fake_bin}:{os.environ['PATH']}"}
-        result = subprocess.run(
-            ["bash", str(self.directory / "bin" / "logs_reader_access_list.sh")],
-            capture_output=True, text=True, timeout=10,
-            env=env,
+        # Container missing: inspect fails -> Scrape fails, distinct from no-match.
+        result = self.run_scrape_with_fake_docker(
+            "echo 'Error: No such container' >&2; exit 1", "exit 0"
         )
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("not found or not running", result.stderr)
 
-    def test_docker_zero_matches_does_not_abort(self):
-        # Docker mode: grep finds no matches (exit 1) → must not abort pipeline.
-        # Fake docker passes container inspect but exec exits 1 (grep no-match).
-        fake_bin = self.directory / "fake_bin"
-        fake_bin.mkdir()
-        fake_docker = fake_bin / "docker"
-        fake_docker.write_text(
-            "#!/usr/bin/env bash\n"
-            "# Fake docker: pass container inspect, but exec exits 1 (grep no-match)\n"
-            "if [[ \"$1\" == \"container\" && \"$2\" == \"inspect\" ]]; then\n"
-            "  exit 0  # Container exists\n"
-            "elif [[ \"$1\" == \"exec\" ]]; then\n"
-            "  exit 1  # grep found no matches\n"
-            "fi\n"
-        )
-        fake_docker.chmod(0o755)
+    def test_docker_stopped_container_fails_loudly(self):
+        # Container exists but is stopped: must not be mistaken for zero matches.
+        result = self.run_scrape_with_fake_docker("echo false; exit 0", "exit 1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("not found or not running", result.stderr)
 
-        env = {**os.environ, "PATH": f"{fake_bin}:{os.environ['PATH']}"}
-        result = subprocess.run(
-            ["bash", str(self.directory / "bin" / "logs_reader_access_list.sh")],
-            capture_output=True, text=True, timeout=10,
-            env=env,
-        )
+    def test_docker_exec_failure_fails_loudly(self):
+        # docker exec itself failing (exit 125) is a fetch error, not zero matches.
+        result = self.run_scrape_with_fake_docker(self.RUNNING, "exit 125")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Failed to read logs", result.stderr)
+
+    def test_docker_zero_matches_does_not_abort(self):
+        # grep no-match (exec exit 1) on a running container -> empty input, exit 0.
+        result = self.run_scrape_with_fake_docker(self.RUNNING, "exit 1")
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        ips = (self.directory / "client_ips.txt").read_text().strip()
+        self.assertEqual(ips, "")
+
+    def test_file_mode_needs_only_env_file(self):
+        # File mode uses neither Docker vars nor FILTER_PATTERN/LINES_TO_READ.
+        (self.directory / ".env").write_text("UNRELATED=1\n")
+        fixture = self.directory / "fixture.log"
+        fixture.write_text("[Client 203.0.113.9] denied\n")
+        result = self.run_scrape(str(fixture))
         self.assertEqual(result.returncode, 0, msg=result.stderr)
 
-        ip_file = self.directory / "client_ips.txt"
-        if ip_file.exists():
-            ips = ip_file.read_text().strip()
-            self.assertEqual(ips, "")
+    def test_file_mode_does_not_touch_logs_txt(self):
+        logs = self.directory / "logs.txt"
+        logs.write_text("sentinel\n")
+        fixture = self.directory / "fixture.log"
+        fixture.write_text("[Client 203.0.113.9] denied\n")
+        result = self.run_scrape(str(fixture))
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertEqual(logs.read_text(), "sentinel\n")
 
     def test_combined_fixture_new_already_listed_and_malformed(self):
         # Combined fixture: new IPs + already-listed IPs + malformed IPs.

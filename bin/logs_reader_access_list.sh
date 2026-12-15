@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-
+# shellcheck disable=SC2154 # config vars are exported by init_env from .env
 set -Eeuo pipefail
 trap 'echo "ERROR: $(basename "$0") failed at line $LINENO" >&2' ERR
 
@@ -30,8 +30,8 @@ check_dependencies() {
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
-output_file="$REPO_ROOT/logs.txt"
-ip_file="$REPO_ROOT/client_ips.txt"
+OUTPUT_FILE="$REPO_ROOT/logs.txt"
+IP_FILE="$REPO_ROOT/client_ips.txt"
 
 print_usage() {
   echo "Usage: $(basename "$0") [log_file]"
@@ -40,46 +40,44 @@ print_usage() {
 
 # ---------------------------------------------------------------------------
 # Fetch adapters
+# Each adapter prints the path of the log file to scan on stdout and returns 1
+# on a genuine fetch failure. "No matches" is empty input, not a failure.
 # ---------------------------------------------------------------------------
 fetch_from_docker() {
-  # Verify container exists and is running before attempting grep.
-  # docker exec returns exit 1 for both "container missing" and "grep no-match",
-  # so we must check container health first to distinguish them.
-  if ! docker container inspect "${DOCKER_CONTAINER_NAME}" >/dev/null 2>&1; then
+  # docker exec exits 1 both for "container missing/stopped" and for "grep found
+  # nothing", so verify the container is running first to tell them apart.
+  local running
+  running=$(docker container inspect -f '{{.State.Running}}' "${DOCKER_CONTAINER_NAME}" 2>/dev/null) || running=""
+  if [[ "$running" != "true" ]]; then
     echo "Error: Container '${DOCKER_CONTAINER_NAME}' not found or not running" >&2
     return 1
   fi
-  
-  # Run grep inside Docker container. Capture output and exit code separately
-  # so we can distinguish grep exit 1 (no matches) from docker failure.
+
   local grep_output
   local grep_exit=0
-  
   grep_output=$(docker exec "${DOCKER_CONTAINER_NAME}" bash -c "grep -hiE '${FILTER_PATTERN}' ${DOCKER_CONTAINER_LOG} 2>/dev/null" 2>/dev/null) || grep_exit=$?
-  
-  # grep exit 1 = no matches (not an error); container already verified above
-  if [[ $grep_exit -eq 1 ]]; then
-    grep_output=""
-  elif [[ $grep_exit -gt 1 ]]; then
-    # grep error or unexpected docker exec failure
+
+  # grep exit 1 = no matches (empty input); anything above 1 is a real failure.
+  if [[ $grep_exit -gt 1 ]]; then
     echo "Failed to read logs from container: ${DOCKER_CONTAINER_NAME}" >&2
     return 1
   fi
-  
-  # Write output to file (tail handles empty input gracefully)
-  echo "$grep_output" | tail -n "${LINES_TO_READ}" >"$output_file"
-  return 0
+
+  if [[ -n "$grep_output" ]]; then
+    printf '%s\n' "$grep_output" | tail -n "${LINES_TO_READ}" >"$OUTPUT_FILE"
+  else
+    : >"$OUTPUT_FILE"
+  fi
+  echo "$OUTPUT_FILE"
 }
 
 fetch_from_file() {
-  local input_file="$1"
-  if [[ ! -f "$input_file" ]]; then
-    echo "Log file not found: $input_file" >&2
+  local fixture_file="$1"
+  if [[ ! -f "$fixture_file" ]]; then
+    echo "Log file not found: $fixture_file" >&2
     return 1
   fi
-  # File mode: just copy to output_file for consistent processing
-  cp "$input_file" "$output_file"
-  return 0
+  echo "$fixture_file"
 }
 
 # ---------------------------------------------------------------------------
@@ -94,33 +92,21 @@ main() {
   fi
 
   local input_file
-  local use_docker=true
+  local fetch_adapter
 
   if [[ $# -gt 0 ]]; then
-    # File mode: only require FILTER_PATTERN and LINES_TO_READ
-    init_env "$REPO_ROOT" FILTER_PATTERN LINES_TO_READ
-    input_file="$1"
-    use_docker=false
+    # File mode: the fixture file needs no config beyond .env itself.
+    init_env "$REPO_ROOT"
+    fetch_adapter=fetch_from_file
   else
-    # Docker mode: require all Docker vars
     init_env "$REPO_ROOT" DOCKER_CONTAINER_NAME DOCKER_CONTAINER_LOG FILTER_PATTERN LINES_TO_READ
-    use_docker=true
+    fetch_adapter=fetch_from_docker
   fi
 
-  # Fetch logs using appropriate adapter
-  if [[ "$use_docker" == true ]]; then
-    if ! fetch_from_docker; then
-      exit 1
-    fi
-    input_file="$output_file"
-  else
-    if ! fetch_from_file "$input_file"; then
-      exit 1
-    fi
-  fi
+  input_file=$("$fetch_adapter" "$@") || exit 1
 
-  if [[ ! -f "$ip_file" ]]; then
-    touch "$ip_file"
+  if [[ ! -f "$IP_FILE" ]]; then
+    touch "$IP_FILE"
   fi
 
   mapfile -t raw_ips < <(
@@ -145,8 +131,8 @@ main() {
   fi
 
   for ip in "${extracted_ips[@]}"; do
-    if ! grep -Fxq -- "$ip" "$ip_file"; then
-      echo "$ip" >>"$ip_file"
+    if ! grep -Fxq -- "$ip" "$IP_FILE"; then
+      echo "$ip" >>"$IP_FILE"
     fi
   done
 
