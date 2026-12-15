@@ -279,6 +279,86 @@ class AccessListUpdateTest(FailurePathsMixin, unittest.TestCase):
         self.assertEqual(len(self.updates), 1)
         self.assertEqual(self.updates[0], payload)
 
+    # --- Ticket #13: Apply validates Blocklist at trust boundary ---
+
+    def test_apply_rejects_crlf_lines(self):
+        # CRLF remnants from Windows editors must not become deny rules.
+        (self.directory / "client_ips.txt").write_bytes(b"198.51.100.1\r\n203.0.113.50\r\n")
+        result = subprocess.run(
+            ["bash", str(self.directory / "bin" / "ngnix.sh")],
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertEqual(len(self.updates), 1)
+        denies = {r["address"] for r in self.updates[0]["clients"] if r["directive"] == "deny"}
+        # Only well-formed IPs (without \r) should be applied
+        self.assertIn("198.51.100.1", denies)
+        self.assertIn("203.0.113.50", denies)
+        self.assertNotIn("198.51.100.1\r", denies)
+        # Malformed lines reported
+        self.assertIn("malformed", result.stderr.lower())
+
+    def test_apply_rejects_whitespace_only_lines(self):
+        # Whitespace-only lines must be skipped, not sent as deny addresses.
+        (self.directory / "client_ips.txt").write_text("198.51.100.1\n   \n\t\n203.0.113.7\n")
+        result = subprocess.run(
+            ["bash", str(self.directory / "bin" / "ngnix.sh")],
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertEqual(len(self.updates), 1)
+        denies = {r["address"] for r in self.updates[0]["clients"] if r["directive"] == "deny"}
+        self.assertEqual(denies, {"198.51.100.1", "203.0.113.7"})
+        # Whitespace lines reported as malformed
+        self.assertIn("malformed", result.stderr.lower())
+
+    def test_apply_rejects_non_ipv4_garbage(self):
+        # Non-IPv4 garbage must not become deny rules.
+        (self.directory / "client_ips.txt").write_text(
+            "198.51.100.1\nnot-an-ip\n999.999.999.999\n203.0.113.7\n"
+        )
+        result = subprocess.run(
+            ["bash", str(self.directory / "bin" / "ngnix.sh")],
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertEqual(len(self.updates), 1)
+        denies = {r["address"] for r in self.updates[0]["clients"] if r["directive"] == "deny"}
+        self.assertEqual(denies, {"198.51.100.1", "203.0.113.7"})
+        self.assertNotIn("not-an-ip", denies)
+        self.assertNotIn("999.999.999.999", denies)
+        # Malformed lines reported
+        self.assertIn("not-an-ip", result.stderr)
+        self.assertIn("999.999.999.999", result.stderr)
+
+    def test_apply_mixed_valid_and_invalid_only_applies_valid(self):
+        # Mixed fixture: only well-formed IPs become deny rules.
+        (self.directory / "client_ips.txt").write_text(
+            "198.51.100.1\ngarbage\n   \n10.0.0.1\r\n203.0.113.7\n"
+        )
+        result = subprocess.run(
+            ["bash", str(self.directory / "bin" / "ngnix.sh")],
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertEqual(len(self.updates), 1)
+        denies = {r["address"] for r in self.updates[0]["clients"] if r["directive"] == "deny"}
+        self.assertEqual(denies, {"198.51.100.1", "10.0.0.1", "203.0.113.7"})
+        # Malformed lines reported in status log
+        self.assertIn("malformed", self.status_log_text().lower())
+
+    def test_apply_does_not_modify_blocklist_with_malformed_lines(self):
+        # Append-only invariant: malformed lines are never deleted from client_ips.txt.
+        original_content = "198.51.100.1\ngarbage\n203.0.113.7\n"
+        (self.directory / "client_ips.txt").write_text(original_content)
+        result = subprocess.run(
+            ["bash", str(self.directory / "bin" / "ngnix.sh")],
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        # client_ips.txt must be unchanged
+        self.assertEqual((self.directory / "client_ips.txt").read_text(), original_content)
+
 
 class RollbackTest(FailurePathsMixin, unittest.TestCase):
     """Harness for rollback_access_list.sh against a mock NPM."""
@@ -629,6 +709,7 @@ class ScrapeTest(unittest.TestCase):
         shutil.copy(SCRAPE_SCRIPT, bin_dir / "logs_reader_access_list.sh")
         (self.directory / "lib").mkdir()
         shutil.copy(REPO_ROOT / "lib" / "env.sh", self.directory / "lib" / "env.sh")
+        shutil.copy(REPO_ROOT / "lib" / "ipv4_validator.sh", self.directory / "lib" / "ipv4_validator.sh")
         self.addCleanup(self.temp.cleanup)
 
         (self.directory / ".env").write_text(
@@ -800,9 +881,9 @@ class ScriptConfigFailureTest(unittest.TestCase):
     """Each real script rejects a bad .env loudly, before doing any work."""
 
     SCRIPTS = [
-        (SCRIPT, ["lib/env.sh", "lib/backup_naming.sh", "lib/npm_client.sh", "lib/payload_builder.sh"]),
+        (SCRIPT, ["lib/env.sh", "lib/backup_naming.sh", "lib/npm_client.sh", "lib/payload_builder.sh", "lib/ipv4_validator.sh"]),
         (ROLLBACK_SCRIPT, ["lib/env.sh", "lib/backup_naming.sh", "lib/npm_client.sh", "lib/payload_builder.sh"]),
-        (SCRAPE_SCRIPT, ["lib/env.sh"]),
+        (SCRAPE_SCRIPT, ["lib/env.sh", "lib/ipv4_validator.sh"]),
     ]
 
     def run_script(self, script, libs, env_text):
