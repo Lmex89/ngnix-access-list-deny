@@ -22,6 +22,7 @@ class AccessListUpdateTest(unittest.TestCase):
         lib_dir = self.directory / "lib"
         lib_dir.mkdir()
         shutil.copy(SCRIPT.parent / "lib" / "npm_client.sh", lib_dir / "npm_client.sh")
+        shutil.copy(SCRIPT.parent / "lib" / "payload_builder.sh", lib_dir / "payload_builder.sh")
         self.current = {
             "name": "block-up",
             "satisfy_any": True,
@@ -108,6 +109,32 @@ class AccessListUpdateTest(unittest.TestCase):
     def test_dry_run_does_not_update_access_list(self):
         self.run_update("198.51.100.1\n", "--dry-run")
         self.assertEqual(self.updates, [])
+
+    def test_dry_run_previews_same_payload_without_put(self):
+        self.current["clients"] = [{"directive": "deny", "address": "203.0.113.7"}]
+        (self.directory / "client_ips.txt").write_text("198.51.100.1\n")
+        preview = subprocess.run(
+            ["bash", str(self.directory / "ngnix.sh"), "--dry-run"],
+            check=True, capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(self.updates, [])
+        payload = json.loads(preview.stdout)
+        self.assertEqual(
+            [rule["directive"] for rule in payload["clients"]],
+            ["deny", "deny", "allow"],
+        )
+        self.assertEqual(payload["clients"][-1], {"directive": "allow", "address": "all"})
+        self.assertEqual(
+            {rule["address"] for rule in payload["clients"] if rule["directive"] == "deny"},
+            {"203.0.113.7", "198.51.100.1"},
+        )
+        self.assertEqual(payload["items"], [{"username": "test-user", "password": ""}])
+        subprocess.run(
+            ["bash", str(self.directory / "ngnix.sh")],
+            check=True, capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(len(self.updates), 1)
+        self.assertEqual(self.updates[0], payload)
 
 
 class RollbackTest(unittest.TestCase):

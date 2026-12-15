@@ -108,6 +108,8 @@ Preview planned deny rules without applying them (dry-run):
 bash ngnix.sh --dry-run
 ```
 
+`--dry-run` prints the exact PUT payload as JSON to stdout (banners stay on stderr).
+
 Apply deny rules without running the reader (uses existing `client_ips.txt`):
 
 ```bash
