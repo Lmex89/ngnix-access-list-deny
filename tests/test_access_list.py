@@ -16,6 +16,7 @@ class AccessListUpdateTest(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.directory = Path(self.temp.name)
         shutil.copy(SCRIPT, self.directory / "ngnix.sh")
+        shutil.copytree(SCRIPT.parent / "lib", self.directory / "lib")
         self.current = {
             "name": "block-up",
             "satisfy_any": True,
@@ -99,9 +100,65 @@ class AccessListUpdateTest(unittest.TestCase):
             {"directive": "allow", "address": "all"},
         ])
 
+    def test_missing_allow_all_is_added_after_new_denies(self):
+        self.current["clients"] = [{"directive": "deny", "address": "203.0.113.7"}]
+        self.run_update("198.51.100.1\n")
+        self.assertEqual([r["directive"] for r in self.updates[0]["clients"]],
+                         ["deny", "deny", "allow"])
+        self.assertEqual(self.updates[0]["clients"][-1],
+                         {"directive": "allow", "address": "all"})
+
+    def test_duplicate_blocklist_lines_are_deduped(self):
+        self.run_update("198.51.100.1\n198.51.100.1\n203.0.113.7\n")
+        denies = [r["address"] for r in self.updates[0]["clients"] if r["directive"] == "deny"]
+        self.assertEqual(sorted(denies), ["198.51.100.1", "203.0.113.7"])
+
+    def test_basic_auth_users_preserved_with_blanked_passwords(self):
+        self.current["items"] = [
+            {"username": "alice", "password": "masked"},
+            {"username": "bob", "password": "masked"},
+        ]
+        self.run_update("198.51.100.1\n")
+        self.assertEqual(self.updates[0]["items"], [
+            {"username": "alice", "password": ""},
+            {"username": "bob", "password": ""},
+        ])
+
+    def test_manually_added_deny_survives_apply(self):
+        self.current["clients"].append({"directive": "deny", "address": "192.0.2.50"})
+        self.run_update("198.51.100.1\n")
+        denies = {r["address"] for r in self.updates[0]["clients"] if r["directive"] == "deny"}
+        self.assertEqual(denies, {"203.0.113.7", "192.0.2.50", "198.51.100.1"})
+
     def test_dry_run_does_not_update_access_list(self):
         self.run_update("198.51.100.1\n", "--dry-run")
         self.assertEqual(self.updates, [])
+
+    def test_dry_run_previews_same_payload_without_put(self):
+        self.current["clients"] = [{"directive": "deny", "address": "203.0.113.7"}]
+        (self.directory / "client_ips.txt").write_text("198.51.100.1\n")
+        preview = subprocess.run(
+            ["bash", str(self.directory / "ngnix.sh"), "--dry-run"],
+            check=True, capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(self.updates, [])
+        payload = json.loads(preview.stdout)
+        self.assertEqual(
+            [rule["directive"] for rule in payload["clients"]],
+            ["deny", "deny", "allow"],
+        )
+        self.assertEqual(payload["clients"][-1], {"directive": "allow", "address": "all"})
+        self.assertEqual(
+            {rule["address"] for rule in payload["clients"] if rule["directive"] == "deny"},
+            {"203.0.113.7", "198.51.100.1"},
+        )
+        self.assertEqual(payload["items"], [{"username": "test-user", "password": ""}])
+        subprocess.run(
+            ["bash", str(self.directory / "ngnix.sh")],
+            check=True, capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(len(self.updates), 1)
+        self.assertEqual(self.updates[0], payload)
 
 
 if __name__ == "__main__":

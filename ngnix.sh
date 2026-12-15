@@ -60,6 +60,9 @@ done
 # Helpers
 # ---------------------------------------------------------------------------
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib/payload_builder.sh
+source "$SCRIPT_DIR/lib/payload_builder.sh"
+
 IP_FILE="$SCRIPT_DIR/client_ips.txt"
 BACKUP_DIR="$SCRIPT_DIR/access_list_backups"
 STATUS_LOG="$SCRIPT_DIR/pipeline_status.log"
@@ -218,6 +221,10 @@ main() {
     exit 1
   }
 
+  # --- Build payload through the single payload module ---
+  local PAYLOAD
+  PAYLOAD=$(build_access_list_payload "$CURRENT" "$DENY_RULES")
+
   # --- Dry-run: show what would change and stop ---
   if $dry_run; then
     echo "=== DRY RUN — no changes will be applied ===" >&2
@@ -228,35 +235,10 @@ main() {
       jq -r '.[].address' <<< "$DENY_RULES" | sed 's/^/  /' >&2
     fi
     echo "=== END DRY RUN ===" >&2
+    jq . <<< "$PAYLOAD"
     log_status "DRY-RUN: $NEW_DENY_COUNT new deny rule(s) would be added"
     exit 0
   fi
-
-  # --- Build payload ---
-  local PAYLOAD
-  PAYLOAD=$(jq -n \
-    --argjson c "$CURRENT" \
-    --argjson d "$DENY_RULES" '
-  {
-    name: $c.name,
-    satisfy_any: $c.satisfy_any,
-    pass_auth: $c.pass_auth,
-    items: (($c.items // []) | map({
-      username: .username,
-      password: ""
-    })),
-    clients: (
-      (($c.clients // []) | map({directive: .directive, address: .address}))
-      + $d
-      | unique_by(.directive + "|" + .address)
-      | sort_by(if .directive == "deny" then 0 else 1 end)
-    )
-  }
-  | if any(.clients[]; .directive == "allow" and .address == "all")
-    then .
-    else .clients += [{directive:"allow", address:"all"}]
-    end
-  ')
 
   # --- Apply update ---
   api_request PUT "$NPM_URL/nginx/access-lists/$ACCESS_LIST_ID" "$PAYLOAD"
