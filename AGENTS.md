@@ -31,8 +31,13 @@ no build system, no CI.
 | Roll back a specific backup | `bash rollback_access_list.sh access_list_2_YYYYMMDD_HHMMSS.json` |
 | Run unit tests (Python, mock HTTP server) | `python3 -m unittest tests/test_access_list.py` |
 
-Tests cover `ngnix.sh` only (deny ordering, allow-all preservation, dry-run) against a local
-mock HTTP server — the reader and rollback scripts have **no** tests.
+Tests cover all three pipeline stages against a local mock HTTP server: Apply
+(`AccessListUpdateTest` — deny ordering, allow-all preservation, dedupe, password blanking,
+manual deny survival, dry-run), Rollback (`RollbackTest` — password blanking, allow-all
+preservation, payload structure, dedupe, backup-order preservation), and Scrape
+(`ScrapeTest` — IP extraction, blocklist dedup, malformed IP filtering). Apply and Rollback
+also share failure-path tests (`FailurePathsMixin` — auth failure, GET/PUT non-200, curl
+timeout, unreachable server; each must fail loudly, leave a status record, and never PUT).
 
 Verification (no CI exists, `shellcheck` is **not** installed):
 
@@ -55,14 +60,24 @@ temp copy of the repo if you must not pollute it.
   diff against existing `deny` entries → `PUT`. The payload rebuilds `items` with blanked
   passwords (the API never returns them) and always re-adds `allow all`; it dedupes clients
   by `directive|address`. Dropping either behavior can lock you out or wipe basic-auth users.
-  It also pins `PATH` to standard system dirs at the top, which is what makes it cron-safe
-  (the reader and rollback do **not** pin PATH).
-- Rollback: restores a backup via `PUT` with the same password-blanking and `allow all`
-  safeguards, and first saves the current state as `…_before_rollback_<ts>.json`. No dry-run.
+  It also pins `PATH` to standard system dirs via `lib/npm_client.sh` (sourced by both
+  `ngnix.sh` and `rollback_access_list.sh`), which is what makes them cron-safe
+  (the reader does **not** pin PATH).
+- Rollback: restores a backup via `PUT` with password-blanking, `allow all` preservation,
+  and dedupe (via the shared payload module); preserves backup order (no deny-first sort).
+  Its default (no-arg) backup pick **excludes** `*_before_rollback_*` safety snapshots, so it
+  restores the newest Apply backup. Pass a snapshot path explicitly to restore one.
+  First saves the current state as `…_before_rollback_<ts>.json`. No dry-run.
+- Shared modules in `lib/`: `env.sh` (`.env` loading, validation, used by all three scripts;
+  no PATH pinning), `npm_client.sh` (PATH pin, curl timeouts 10s/30s overridable via
+  `NPM_CONNECT_TIMEOUT` / `NPM_MAX_TIME`, auth, GET/PUT, backup, `pipeline_status.log`
+  records for Apply **and** Rollback, including curl failures), `payload_builder.sh`.
+  `api_request` resets `HTTP_CODE`/`BODY` every call and logs curl failures; callers must
+  propagate failure (`|| return 1` / `|| exit 1`), never rely on `set -e` inside `$(…)`.
 - Each script resolves its own `SCRIPT_DIR`, so cwd never matters, and each loads `.env`
-  from the repo root with a hand-rolled `load_env_file` loop — **not** `source`. So no shell
-  expansion in `.env` values. Adding a new required variable means adding it to the
-  per-script validation `for var in …` loop too.
+  from the repo root with the hand-rolled `load_env_file` in `lib/env.sh` — **not** `source`.
+  So no shell expansion in `.env` values. Adding a new required variable means adding it to
+  that script's `init_env "$SCRIPT_DIR" VAR…` call.
   - Reader requires: `DOCKER_CONTAINER_NAME`, `DOCKER_CONTAINER_LOG`, `FILTER_PATTERN`, `LINES_TO_READ`
   - `ngnix.sh` / rollback require: `NPM_URL`, `NPM_EMAIL`, `NPM_PASSWORD`, `ACCESS_LIST_ID`
 

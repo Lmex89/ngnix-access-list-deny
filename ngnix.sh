@@ -2,108 +2,21 @@
 set -Eeuo pipefail
 trap 'echo "ERROR: $(basename "$0") failed at line $LINENO" >&2' ERR
 
-# Ensure essential commands are in PATH for crontab environments
-export PATH="/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
-
 # ---------------------------------------------------------------------------
-# Load environment variables from .env file
-# ---------------------------------------------------------------------------
-ENV_FILE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/.env"
-if [[ ! -f "$ENV_FILE" ]]; then
-  echo "Error: .env file not found at $ENV_FILE" >&2
-  echo "Please copy .env.example to .env and fill in the values" >&2
-  exit 1
-fi
-
-load_env_file() {
-  local env_file="$1"
-  local line key value
-
-  while IFS= read -r line || [[ -n "$line" ]]; do
-    line="${line%$'\r'}"
-
-    [[ -z "$line" || "$line" =~ ^[[:space:]]*# ]] && continue
-
-    if [[ ! "$line" =~ ^[[:space:]]*[A-Za-z_][A-Za-z0-9_]*[[:space:]]*= ]]; then
-      continue
-    fi
-
-    key="${line%%=*}"
-    value="${line#*=}"
-
-    key="${key#${key%%[![:space:]]*}}"
-    key="${key%${key##*[![:space:]]}}"
-    value="${value#${value%%[![:space:]]*}}"
-    value="${value%${value##*[![:space:]]}}"
-
-    if [[ "$value" =~ ^\".*\"$ || "$value" =~ ^\'.*\'$ ]]; then
-      value="${value:1:${#value}-2}"
-    fi
-
-    export "$key=$value"
-  done < "$env_file"
-}
-
-load_env_file "$ENV_FILE"
-
-# ---------------------------------------------------------------------------
-# Validate required variables
-# ---------------------------------------------------------------------------
-for var in NPM_URL NPM_EMAIL NPM_PASSWORD ACCESS_LIST_ID; do
-  if [[ -z "${!var:-}" ]]; then
-    echo "Error: Required environment variable $var is not set" >&2
-    exit 1
-  fi
-done
-
-# ---------------------------------------------------------------------------
-# Helpers
+# Source shared modules, load .env, validate required variables
 # ---------------------------------------------------------------------------
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# shellcheck source=lib/payload_builder.sh
+source "$SCRIPT_DIR/lib/npm_client.sh"
+source "$SCRIPT_DIR/lib/env.sh"
 source "$SCRIPT_DIR/lib/payload_builder.sh"
+init_env "$SCRIPT_DIR" NPM_URL NPM_EMAIL NPM_PASSWORD ACCESS_LIST_ID
 
+# ---------------------------------------------------------------------------
+# Script-specific paths
+# ---------------------------------------------------------------------------
 IP_FILE="$SCRIPT_DIR/client_ips.txt"
 BACKUP_DIR="$SCRIPT_DIR/access_list_backups"
 STATUS_LOG="$SCRIPT_DIR/pipeline_status.log"
-
-log_status() {
-  local message="$1"
-  printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$message" >> "$STATUS_LOG"
-}
-
-# Perform an authenticated API request.  Sets HTTP_CODE and BODY globals.
-# Usage: api_request GET|POST|PUT <url> [data_json]
-api_request() {
-  local method="$1" url="$2" data="${3:-}"
-  local response_file
-  response_file=$(mktemp)
-
-  local http_code
-  local curl_args=(
-    -sS -w "%{http_code}"
-    -X "$method"
-    -H "Content-Type: application/json"
-    "$url"
-  )
-  if [[ -n "${TOKEN:-}" ]]; then
-    curl_args+=(-H "Authorization: Bearer $TOKEN")
-  fi
-
-  if [[ -n "$data" ]]; then
-    curl_args+=(-d "$data")
-  fi
-
-  http_code=$(curl "${curl_args[@]}" -o "$response_file" 2>/dev/null) || {
-    rm -f "$response_file"
-    echo "ERROR: curl request failed to $url" >&2
-    return 1
-  }
-
-  BODY=$(cat "$response_file")
-  rm -f "$response_file"
-  HTTP_CODE="$http_code"
-}
 
 # ---------------------------------------------------------------------------
 # Main
@@ -119,47 +32,13 @@ main() {
   fi
 
   # --- Authenticate ---
-  local login_data
-  login_data=$(jq -n --arg id "$NPM_EMAIL" --arg secret "$NPM_PASSWORD" \
-    '{"identity": $id, "secret": $secret}')
-
-  api_request POST "$NPM_URL/tokens" "$login_data" || {
-    echo "ERROR: Failed to obtain authentication token from $NPM_URL" >&2
-    log_status "ERROR: Failed to obtain authentication token from $NPM_URL"
-    exit 1
-  }
-  if [[ "$HTTP_CODE" -ne 200 ]]; then
-    echo "ERROR: Authentication failed (HTTP $HTTP_CODE)" >&2
-    log_status "ERROR: Authentication failed (HTTP $HTTP_CODE)"
-    exit 1
-  fi
-
-  TOKEN=$(echo "$BODY" | jq -r '.token')
-  if [[ -z "$TOKEN" || "$TOKEN" == "null" ]]; then
-    echo "ERROR: Invalid token received from API" >&2
-    log_status "ERROR: Invalid token received from API"
-    exit 1
-  fi
+  authenticate
 
   # --- Fetch current access list ---
-  api_request GET "$NPM_URL/nginx/access-lists/$ACCESS_LIST_ID?expand=clients,items"
-  if [[ "$HTTP_CODE" -ne 200 ]]; then
-    echo "ERROR: Failed to fetch access list (HTTP $HTTP_CODE)" >&2
-    log_status "ERROR: Failed to fetch access list (HTTP $HTTP_CODE)"
-    exit 1
-  fi
-  CURRENT="$BODY"
-
-  if [[ -z "$CURRENT" || "$CURRENT" == "null" ]]; then
-    echo "ERROR: Invalid response from access list API" >&2
-    log_status "ERROR: Invalid response from access list API"
-    exit 1
-  fi
+  CURRENT=$(fetch_access_list)
 
   # --- Backup current state ---
-  mkdir -p "$BACKUP_DIR"
-  local BACKUP_FILE="$BACKUP_DIR/access_list_${ACCESS_LIST_ID}_$(date '+%Y%m%d_%H%M%S').json"
-  printf '%s\n' "$CURRENT" | jq . > "$BACKUP_FILE"
+  BACKUP_FILE=$(write_backup "$CURRENT")
 
   # --- Extract currently denied IPs ---
   local CURRENT_DENY_IPS_JSON
@@ -241,13 +120,7 @@ main() {
   fi
 
   # --- Apply update ---
-  api_request PUT "$NPM_URL/nginx/access-lists/$ACCESS_LIST_ID" "$PAYLOAD"
-  if [[ "$HTTP_CODE" -ne 200 ]]; then
-    echo "ERROR: Failed to update access list (HTTP $HTTP_CODE)" >&2
-    echo "Response: $BODY" >&2
-    log_status "ERROR: Failed to update access list (HTTP $HTTP_CODE)"
-    exit 1
-  fi
+  put_access_list "$PAYLOAD" "update" || exit 1
 
   echo "$BODY" | jq .
 

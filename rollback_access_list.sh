@@ -2,97 +2,27 @@
 set -Eeuo pipefail
 trap 'echo "ERROR: $(basename "$0") failed at line $LINENO" >&2' ERR
 
-# Load environment variables from .env file
-ENV_FILE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/.env"
-if [[ ! -f "$ENV_FILE" ]]; then
-  echo "Error: .env file not found at $ENV_FILE" >&2
-  echo "Please copy .env.example to .env and fill in the values" >&2
-  exit 1
-fi
-
-load_env_file() {
-  local env_file="$1"
-  local line key value
-
-  while IFS= read -r line || [[ -n "$line" ]]; do
-    line="${line%$'\r'}"
-
-    [[ -z "$line" || "$line" =~ ^[[:space:]]*# ]] && continue
-
-    if [[ ! "$line" =~ ^[[:space:]]*[A-Za-z_][A-Za-z0-9_]*[[:space:]]*= ]]; then
-      continue
-    fi
-
-    key="${line%%=*}"
-    value="${line#*=}"
-
-    key="${key#${key%%[![:space:]]*}}"
-    key="${key%${key##*[![:space:]]}}"
-    value="${value#${value%%[![:space:]]*}}"
-    value="${value%${value##*[![:space:]]}}"
-
-    if [[ "$value" =~ ^\".*\"$ || "$value" =~ ^\'.*\'$ ]]; then
-      value="${value:1:${#value}-2}"
-    fi
-
-    export "$key=$value"
-  done < "$env_file"
-}
-
-load_env_file "$ENV_FILE"
+# ---------------------------------------------------------------------------
+# Source shared modules, load .env, validate required variables
+# ---------------------------------------------------------------------------
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$SCRIPT_DIR/lib/npm_client.sh"
+source "$SCRIPT_DIR/lib/env.sh"
+source "$SCRIPT_DIR/lib/payload_builder.sh"
+init_env "$SCRIPT_DIR" NPM_URL NPM_EMAIL NPM_PASSWORD ACCESS_LIST_ID
 
 # ---------------------------------------------------------------------------
-# Validate required variables
+# Script-specific paths
 # ---------------------------------------------------------------------------
-for var in NPM_URL NPM_EMAIL NPM_PASSWORD ACCESS_LIST_ID; do
-  if [[ -z "${!var:-}" ]]; then
-    echo "Error: Required environment variable $var is not set" >&2
-    exit 1
-  fi
-done
+BACKUP_DIR="$SCRIPT_DIR/access_list_backups"
+STATUS_LOG="$SCRIPT_DIR/pipeline_status.log"
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-BACKUP_DIR="$SCRIPT_DIR/access_list_backups"
-
 print_usage() {
   echo "Usage: $(basename "$0") [backup_file]"
   echo "If backup_file is omitted, the most recent backup for the access list is restored."
-}
-
-# Perform an authenticated API request.  Sets HTTP_CODE and BODY globals.
-# Usage: api_request GET|POST|PUT <url> [data_json]
-api_request() {
-  local method="$1" url="$2" data="${3:-}"
-  local response_file
-  response_file=$(mktemp)
-
-  local http_code
-  local curl_args=(
-    -sS -w "%{http_code}"
-    -X "$method"
-    -H "Content-Type: application/json"
-    "$url"
-  )
-  if [[ -n "${TOKEN:-}" ]]; then
-    curl_args+=(-H "Authorization: Bearer $TOKEN")
-  fi
-
-  if [[ -n "$data" ]]; then
-    curl_args+=(-d "$data")
-  fi
-
-  http_code=$(curl "${curl_args[@]}" -o "$response_file" 2>/dev/null) || {
-    rm -f "$response_file"
-    echo "ERROR: curl request failed to $url" >&2
-    return 1
-  }
-
-  BODY=$(cat "$response_file")
-  rm -f "$response_file"
-  HTTP_CODE="$http_code"
 }
 
 # ---------------------------------------------------------------------------
@@ -122,7 +52,13 @@ resolve_backup_file() {
     return 1
   fi
 
-  latest_file=$(find "$BACKUP_DIR" -maxdepth 1 -type f -name "access_list_${ACCESS_LIST_ID}_*.json" | sort | tail -n 1)
+  # Exclude safety backups (*_before_rollback_*) from default selection.
+  # Without this, a no-arg rollback picks an old safety snapshot (b > digits
+  # in sort order) instead of the newest apply backup.
+  latest_file=$(find "$BACKUP_DIR" -maxdepth 1 -type f \
+    -name "access_list_${ACCESS_LIST_ID}_*.json" \
+    ! -name "access_list_${ACCESS_LIST_ID}_before_rollback_*.json" \
+    | sort | tail -n 1)
 
   if [[ -z "$latest_file" ]]; then
     echo "No backup files found for access list $ACCESS_LIST_ID in $BACKUP_DIR" >&2
@@ -146,74 +82,39 @@ main() {
 
   if ! jq empty "$BACKUP_FILE" >/dev/null 2>&1; then
     echo "Backup file is not valid JSON: $BACKUP_FILE" >&2
+    log_status "ERROR: Rollback backup file is not valid JSON: $BACKUP_FILE"
     exit 1
   fi
 
   # --- Authenticate ---
-  local login_data
-  login_data=$(jq -n --arg id "$NPM_EMAIL" --arg secret "$NPM_PASSWORD" \
-    '{"identity": $id, "secret": $secret}')
-
-  api_request POST "$NPM_URL/tokens" "$login_data" || {
-    echo "ERROR: Failed to obtain authentication token from $NPM_URL" >&2
-    exit 1
-  }
-  if [[ "$HTTP_CODE" -ne 200 ]]; then
-    echo "ERROR: Authentication failed (HTTP $HTTP_CODE)" >&2
-    exit 1
-  fi
-
-  TOKEN=$(echo "$BODY" | jq -r '.token')
-  if [[ -z "$TOKEN" || "$TOKEN" == "null" ]]; then
-    echo "ERROR: Invalid token received from API" >&2
-    exit 1
-  fi
+  authenticate
 
   # --- Fetch current access list (for safety backup) ---
-  api_request GET "$NPM_URL/nginx/access-lists/$ACCESS_LIST_ID?expand=clients,items"
-  if [[ "$HTTP_CODE" -ne 200 ]]; then
-    echo "ERROR: Failed to fetch current access list (HTTP $HTTP_CODE)" >&2
-    exit 1
-  fi
-  local CURRENT="$BODY"
+  local CURRENT
+  CURRENT=$(fetch_access_list)
 
-  mkdir -p "$BACKUP_DIR"
-
-  local SAFETY_BACKUP_FILE="$BACKUP_DIR/access_list_${ACCESS_LIST_ID}_before_rollback_$(date '+%Y%m%d_%H%M%S').json"
-  printf '%s\n' "$CURRENT" | jq . > "$SAFETY_BACKUP_FILE"
+  # --- Save safety backup before restoring ---
+  local SAFETY_BACKUP_FILE
+  SAFETY_BACKUP_FILE=$(write_backup "$CURRENT" "_before_rollback")
 
   # --- Build restore payload ---
+  # ORDERING DECISION: Rollback preserves the backup's client order (no deny-first
+  # sort), but still dedupes by directive|address via the shared payload builder.
+  # This is documented behavior — an operator choice: rollback means "put back
+  # what was there" (with duplicates cleaned up), not "re-apply the Apply
+  # pipeline's deny-first sort".
+  local BACKUP_CONTENT
+  BACKUP_CONTENT=$(cat "$BACKUP_FILE")
+
   local PAYLOAD
-  PAYLOAD=$(jq '
-  {
-    name: .name,
-    satisfy_any: .satisfy_any,
-    pass_auth: .pass_auth,
-    items: ((.items // []) | map({
-      username: .username,
-      password: ""
-    })),
-    clients: ((.clients // []) | map({
-      directive: .directive,
-      address: .address
-    }))
-  }
-  | if any(.clients[]?; .directive == "allow" and .address == "all")
-    then .
-    else .clients += [{directive:"allow", address:"all"}]
-    end
-  ' "$BACKUP_FILE")
+  PAYLOAD=$(build_restore_payload "$BACKUP_CONTENT")
 
   # --- Apply rollback ---
-  api_request PUT "$NPM_URL/nginx/access-lists/$ACCESS_LIST_ID" "$PAYLOAD"
-  if [[ "$HTTP_CODE" -ne 200 ]]; then
-    echo "ERROR: Failed to restore access list (HTTP $HTTP_CODE)" >&2
-    echo "Response: $BODY" >&2
-    exit 1
-  fi
+  put_access_list "$PAYLOAD" "restore" || exit 1
 
   echo "$BODY" | jq .
 
+  log_status "INFO: Restored access list $ACCESS_LIST_ID from $BACKUP_FILE"
   echo "Restored access list from $BACKUP_FILE"
   echo "Current state backup saved to $SAFETY_BACKUP_FILE"
 }
