@@ -1,16 +1,20 @@
 #!/usr/bin/env bash
 # lib/npm_client.sh - Shared NPM client functions
-# Sourced by ngnix.sh and rollback_access_list.sh (before lib/env.sh).
+# Sourced by main.sh, ngnix.sh and rollback_access_list.sh.
+# Depends on lib/env.sh (log_status): the caller must source it too.
 #
 # Caller contract (globals read by this module):
 #   NPM_URL, NPM_EMAIL, NPM_PASSWORD, ACCESS_LIST_ID  - from .env
 #   BACKUP_DIR   - where write_backup writes
-#   STATUS_LOG   - optional; log_status is a no-op when unset
+#   STATUS_LOG   - optional; log_status (lib/env.sh) is a no-op when unset
 #   NPM_CONNECT_TIMEOUT / NPM_MAX_TIME - optional curl timeouts (default 10 / 30)
 # Globals set by this module: TOKEN, HTTP_CODE, BODY.
 #
 # Failure convention: functions print to stderr, write a status record and
 # `return 1`; callers run under `set -e` (or add `|| exit 1`).
+
+# Globals above are provided by the caller, not assigned here.
+# shellcheck disable=SC2154
 
 # Ensure essential commands are in PATH for crontab environments
 export PATH="/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
@@ -64,15 +68,11 @@ api_request() {
 # ---------------------------------------------------------------------------
 authenticate() {
   local login_data
-  # shellcheck disable=SC2154
   login_data=$(jq -n --arg id "$NPM_EMAIL" --arg secret "$NPM_PASSWORD" \
     '{"identity": $id, "secret": $secret}')
 
-  # shellcheck disable=SC2154
   api_request POST "$NPM_URL/tokens" "$login_data" || {
-    # shellcheck disable=SC2154
     echo "ERROR: Failed to obtain authentication token from $NPM_URL" >&2
-    # shellcheck disable=SC2154
     log_status "ERROR: Failed to obtain authentication token from $NPM_URL"
     return 1
   }
@@ -94,7 +94,6 @@ authenticate() {
 # Fetch access list with expand
 # ---------------------------------------------------------------------------
 fetch_access_list() {
-  # shellcheck disable=SC2154
   api_request GET "$NPM_URL/nginx/access-lists/$ACCESS_LIST_ID?expand=clients,items" || return 1
 
   if [[ "$HTTP_CODE" -ne 200 ]]; then
@@ -140,10 +139,8 @@ write_backup() {
   local json_content="$1"
   local suffix="${2:-}"
 
-  # shellcheck disable=SC2154
   mkdir -p "$BACKUP_DIR"
   local backup_file
-  # shellcheck disable=SC2154
   backup_file="$BACKUP_DIR/access_list_${ACCESS_LIST_ID}${suffix}_$(date '+%Y%m%d_%H%M%S').json"
   local tmp_file="$backup_file.tmp"
 

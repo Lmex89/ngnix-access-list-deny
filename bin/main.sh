@@ -6,6 +6,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 source "$REPO_ROOT/lib/npm_client.sh"
+source "$REPO_ROOT/lib/env.sh"
 
 export STATUS_LOG="$REPO_ROOT/pipeline_status.log"
 

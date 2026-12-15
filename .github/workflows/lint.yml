@@ -2,38 +2,20 @@ name: Lint
 
 on:
   push:
+    branches: [main]
   pull_request:
 
 jobs:
   lint:
     runs-on: ubuntu-latest
-    
+
     steps:
-    - uses: actions/checkout@v4
-    
-    - name: Install shellcheck and shfmt
-      run: |
-        sudo apt-get update
-        sudo apt-get install -y shellcheck shfmt
-    
-    - name: Get list of shell files
-      id: sh-files
-      run: |
-        files=$(git ls-files '*.sh' | tr '\n' ' ')
-        echo "files=$files" >> $GITHUB_OUTPUT
-    
-    - name: bash -n syntax check
-      run: |
-        for file in ${{ steps.sh-files.outputs.files }}; do
-          echo "Checking $file"
-          bash -n "$file"
-        done
-    
-    - name: shellcheck
-      run: shellcheck --severity=warning ${{ steps.sh-files.outputs.files }}
-    
-    - name: shfmt formatting check
-      run: shfmt -d -i 2 -bn -ci ${{ steps.sh-files.outputs.files }}
-    
-    - name: Python unit tests
-      run: python3 -m unittest tests/test_access_list.py
+      - uses: actions/checkout@v4
+
+      - name: Install shellcheck and shfmt
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y shellcheck shfmt
+
+      - name: Run quality checks
+        run: bash scripts/lint.sh

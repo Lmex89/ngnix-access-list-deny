@@ -37,8 +37,8 @@ This ensures:
 
 ## Naming Conventions
 
-- **Variables**: `snake_case` (e.g., `script_dir`, `status_log`)
-- **Environment variables**: `UPPER_CASE` (e.g., `NPM_URL`, `ACCESS_LIST_ID`)
+- **Function-local variables**: `snake_case`, declared with `local` (e.g., `backup_file`)
+- **Script-level and global variables**: `UPPER_CASE` (e.g., `SCRIPT_DIR`, `REPO_ROOT`, `STATUS_LOG`, `NPM_URL`). This covers paths, config and anything shared with sourced modules.
 - **Functions**: `snake_case` (e.g., `log_status`, `validate_env`)
 - **Script names**: `snake_case.sh` (e.g., `main.sh`, `ngnix.sh`)
 
@@ -100,14 +100,16 @@ local result=$(some_command)
 Shared modules live in `lib/` and are sourced by scripts:
 
 ```bash
-source "$SCRIPT_DIR/lib/npm_client.sh"
+source "$REPO_ROOT/lib/env.sh"
+source "$REPO_ROOT/lib/npm_client.sh"
 ```
 
 Modules must:
 - Be idempotent (safe to source multiple times)
 - Not call `exit` (use `return` instead)
-- Define functions, not execute code at source time
-- Use environment variables for configuration (set by the caller)
+- Define functions, not execute code at source time. Only exception: `lib/npm_client.sh` pins `PATH` for cron.
+- Use global variables for configuration (set by the caller)
+- State their dependencies on other modules in the header comment (`lib/npm_client.sh` needs `log_status` from `lib/env.sh`, so callers source both)
 
 ## Quality Checks
 
@@ -116,6 +118,8 @@ Run `bash scripts/lint.sh` before committing. It checks:
 2. `shellcheck --severity=warning`: linting
 3. `shfmt -d -i 2 -bn -ci`: formatting
 4. `python3 -m unittest tests/test_access_list.py`: tests
+
+CI runs this same command (`.github/workflows/lint.yml`) and blocks on any failure. The tests for `lint.sh` itself live in `tests/test_lint.py` and run separately (`python3 -m unittest tests/test_lint.py`), because `lint.sh` already runs the main suite.
 
 If a tool is missing, the script tells you how to install it.
 

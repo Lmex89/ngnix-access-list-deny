@@ -724,5 +724,46 @@ class ScriptConfigFailureTest(unittest.TestCase):
                 self.assertIn("is not set", result.stderr)
 
 
+class MainPipelineTest(unittest.TestCase):
+    """bin/main.sh runs the pipeline and records status via log_status."""
+
+    def run_main(self, reader_exit, nginx_exit):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            bin_dir = directory / "bin"
+            bin_dir.mkdir()
+            shutil.copy(REPO_ROOT / "bin" / "main.sh", bin_dir / "main.sh")
+            (directory / "lib").mkdir()
+            for lib in ("lib/env.sh", "lib/npm_client.sh"):
+                shutil.copy(REPO_ROOT / lib, directory / lib)
+            (bin_dir / "logs_reader_access_list.sh").write_text(
+                f"#!/usr/bin/env bash\nexit {reader_exit}\n")
+            (bin_dir / "ngnix.sh").write_text(
+                f"#!/usr/bin/env bash\nexit {nginx_exit}\n")
+            result = subprocess.run(
+                ["bash", str(bin_dir / "main.sh")],
+                capture_output=True, text=True, timeout=10,
+            )
+            log = directory / "pipeline_status.log"
+            status = log.read_text() if log.exists() else ""
+            return result, status
+
+    def test_success_logs_status_and_exits_zero(self):
+        result, status = self.run_main(0, 0)
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertIn("Starting pipeline", status)
+        self.assertIn("Pipeline completed successfully", status)
+
+    def test_reader_failure_is_logged_and_fails(self):
+        result, status = self.run_main(1, 0)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("ERROR: logs_reader_access_list.sh failed", status)
+
+    def test_nginx_failure_is_logged_and_fails(self):
+        result, status = self.run_main(0, 1)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("ERROR: ngnix.sh failed", status)
+
+
 if __name__ == "__main__":
     unittest.main()
