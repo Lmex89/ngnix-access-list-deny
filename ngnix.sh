@@ -60,6 +60,9 @@ done
 # Helpers
 # ---------------------------------------------------------------------------
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib/payload_builder.sh
+source "$SCRIPT_DIR/lib/payload_builder.sh"
+
 IP_FILE="$SCRIPT_DIR/client_ips.txt"
 BACKUP_DIR="$SCRIPT_DIR/access_list_backups"
 STATUS_LOG="$SCRIPT_DIR/pipeline_status.log"
@@ -100,39 +103,6 @@ api_request() {
   BODY=$(cat "$response_file")
   rm -f "$response_file"
   HTTP_CODE="$http_code"
-}
-
-# Build the PUT payload from the current Access List state plus new Deny Rules.
-# Single owner of the four safety invariants on the Apply path (Rollback still
-# carries its own copy until #14): blank basic-auth passwords,
-# Allow-all re-added after every Deny, dedupe by directive|address, deny-first
-# ordering. Add-only: existing rules are carried over, never revoked.
-# Usage: build_access_list_payload '<current_json>' '<new_denies_json>'
-build_access_list_payload() {
-  local current="$1" new_denies="$2"
-  jq -n \
-    --argjson c "$current" \
-    --argjson d "$new_denies" '
-  {
-    name: $c.name,
-    satisfy_any: $c.satisfy_any,
-    pass_auth: $c.pass_auth,
-    items: (($c.items // []) | map({
-      username: .username,
-      password: ""
-    })),
-    clients: (
-      (($c.clients // []) | map({directive: .directive, address: .address}))
-      + $d
-      | unique_by(.directive + "|" + .address)
-      | sort_by(if .directive == "deny" then 0 else 1 end)
-    )
-  }
-  | if any(.clients[]; .directive == "allow" and .address == "all")
-    then .
-    else .clients += [{directive:"allow", address:"all"}]
-    end
-  '
 }
 
 # ---------------------------------------------------------------------------
