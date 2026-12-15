@@ -14,7 +14,9 @@ jobs:
 
       - name: Install shellcheck and shfmt
         run: |
-          sudo apt-get update
+          # Third-party repos on the runner (e.g. packages.microsoft.com) can 403;
+          # the install below still fails if shellcheck/shfmt are unavailable.
+          sudo apt-get update || true
           sudo apt-get install -y shellcheck shfmt
 
       - name: Run quality checks

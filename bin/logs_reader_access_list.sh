@@ -1,16 +1,15 @@
 #!/usr/bin/env bash
-
+# shellcheck disable=SC2154 # config vars are exported by init_env from .env
 set -Eeuo pipefail
 trap 'echo "ERROR: $(basename "$0") failed at line $LINENO" >&2' ERR
 
 # ---------------------------------------------------------------------------
-# Load .env and validate required variables (shared loader; no PATH pinning)
+# Load .env (shared loader; no PATH pinning)
 # ---------------------------------------------------------------------------
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 source "$REPO_ROOT/lib/env.sh"
 source "$REPO_ROOT/lib/ipv4_validator.sh"
-init_env "$REPO_ROOT" DOCKER_CONTAINER_NAME DOCKER_CONTAINER_LOG FILTER_PATTERN LINES_TO_READ
 
 # ---------------------------------------------------------------------------
 # Dependency checks
@@ -31,12 +30,54 @@ check_dependencies() {
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
-output_file="$REPO_ROOT/logs.txt"
-ip_file="$REPO_ROOT/client_ips.txt"
+OUTPUT_FILE="$REPO_ROOT/logs.txt"
+IP_FILE="$REPO_ROOT/client_ips.txt"
 
 print_usage() {
   echo "Usage: $(basename "$0") [log_file]"
   echo "Without a file, the script refreshes logs.txt from Docker, prints unique client IPs, and appends new ones to client_ips.txt."
+}
+
+# ---------------------------------------------------------------------------
+# Fetch adapters
+# Each adapter prints the path of the log file to scan on stdout and returns 1
+# on a genuine fetch failure. "No matches" is empty input, not a failure.
+# ---------------------------------------------------------------------------
+fetch_from_docker() {
+  # docker exec exits 1 both for "container missing/stopped" and for "grep found
+  # nothing", so verify the container is running first to tell them apart.
+  local running
+  running=$(docker container inspect -f '{{.State.Running}}' "${DOCKER_CONTAINER_NAME}" 2>/dev/null) || running=""
+  if [[ "$running" != "true" ]]; then
+    echo "Error: Container '${DOCKER_CONTAINER_NAME}' not found or not running" >&2
+    return 1
+  fi
+
+  local grep_output
+  local grep_exit=0
+  grep_output=$(docker exec "${DOCKER_CONTAINER_NAME}" bash -c "grep -hiE '${FILTER_PATTERN}' ${DOCKER_CONTAINER_LOG} 2>/dev/null" 2>/dev/null) || grep_exit=$?
+
+  # grep exit 1 = no matches (empty input); anything above 1 is a real failure.
+  if [[ $grep_exit -gt 1 ]]; then
+    echo "Failed to read logs from container: ${DOCKER_CONTAINER_NAME}" >&2
+    return 1
+  fi
+
+  if [[ -n "$grep_output" ]]; then
+    printf '%s\n' "$grep_output" | tail -n "${LINES_TO_READ}" >"$OUTPUT_FILE"
+  else
+    : >"$OUTPUT_FILE"
+  fi
+  echo "$OUTPUT_FILE"
+}
+
+fetch_from_file() {
+  local fixture_file="$1"
+  if [[ ! -f "$fixture_file" ]]; then
+    echo "Log file not found: $fixture_file" >&2
+    return 1
+  fi
+  echo "$fixture_file"
 }
 
 # ---------------------------------------------------------------------------
@@ -51,25 +92,21 @@ main() {
   fi
 
   local input_file
+  local fetch_adapter
 
   if [[ $# -gt 0 ]]; then
-    input_file="$1"
+    # File mode: the fixture file needs no config beyond .env itself.
+    init_env "$REPO_ROOT"
+    fetch_adapter=fetch_from_file
   else
-    # shellcheck disable=SC2154
-    if ! docker exec "${DOCKER_CONTAINER_NAME}" bash -c "grep -hiE '${FILTER_PATTERN}' ${DOCKER_CONTAINER_LOG} 2>/dev/null" | tail -n "${LINES_TO_READ}" >"$output_file"; then
-      echo "Failed to read logs from container: ${DOCKER_CONTAINER_NAME}" >&2
-      exit 1
-    fi
-    input_file="$output_file"
+    init_env "$REPO_ROOT" DOCKER_CONTAINER_NAME DOCKER_CONTAINER_LOG FILTER_PATTERN LINES_TO_READ
+    fetch_adapter=fetch_from_docker
   fi
 
-  if [[ ! -f "$input_file" ]]; then
-    echo "Log file not found: $input_file" >&2
-    exit 1
-  fi
+  input_file=$("$fetch_adapter" "$@") || exit 1
 
-  if [[ ! -f "$ip_file" ]]; then
-    touch "$ip_file"
+  if [[ ! -f "$IP_FILE" ]]; then
+    touch "$IP_FILE"
   fi
 
   mapfile -t raw_ips < <(
@@ -94,8 +131,8 @@ main() {
   fi
 
   for ip in "${extracted_ips[@]}"; do
-    if ! grep -Fxq -- "$ip" "$ip_file"; then
-      echo "$ip" >>"$ip_file"
+    if ! grep -Fxq -- "$ip" "$IP_FILE"; then
+      echo "$ip" >>"$IP_FILE"
     fi
   done
 
