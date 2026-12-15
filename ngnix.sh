@@ -103,7 +103,8 @@ api_request() {
 }
 
 # Build the PUT payload from the current Access List state plus new Deny Rules.
-# Single owner of the four safety invariants: blank basic-auth passwords,
+# Single owner of the four safety invariants on the Apply path (Rollback still
+# carries its own copy until #14): blank basic-auth passwords,
 # Allow-all re-added after every Deny, dedupe by directive|address, deny-first
 # ordering. Add-only: existing rules are carried over, never revoked.
 # Usage: build_access_list_payload '<current_json>' '<new_denies_json>'
