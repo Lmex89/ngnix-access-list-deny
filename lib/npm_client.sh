@@ -133,6 +133,8 @@ put_access_list() {
 # Write backup (to $BACKUP_DIR for $ACCESS_LIST_ID)
 # ---------------------------------------------------------------------------
 # Usage: write_backup <json_content> [suffix]
+# Suffix "_before_rollback" produces a safety backup; empty suffix an Apply
+# backup.  Filenames come from lib/backup_naming.sh (the naming authority).
 # Returns: backup file path via stdout. Written to a temp file first so a
 # failed jq never leaves a truncated backup behind.
 write_backup() {
@@ -140,8 +142,13 @@ write_backup() {
   local suffix="${2:-}"
 
   mkdir -p "$BACKUP_DIR"
-  local backup_file
-  backup_file="$BACKUP_DIR/access_list_${ACCESS_LIST_ID}${suffix}_$(date '+%Y%m%d_%H%M%S').json"
+  local backup_name
+  if [[ "$suffix" == "_before_rollback" ]]; then
+    backup_name=$(safety_backup_name)
+  else
+    backup_name=$(apply_backup_name)
+  fi
+  local backup_file="$BACKUP_DIR/$backup_name"
   local tmp_file="$backup_file.tmp"
 
   if ! printf '%s\n' "$json_content" | jq . >"$tmp_file"; then

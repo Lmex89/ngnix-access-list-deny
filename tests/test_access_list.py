@@ -294,6 +294,7 @@ class RollbackTest(FailurePathsMixin, unittest.TestCase):
         shutil.copy(REPO_ROOT / "lib" / "npm_client.sh", lib_dir / "npm_client.sh")
         shutil.copy(REPO_ROOT / "lib" / "env.sh", lib_dir / "env.sh")
         shutil.copy(REPO_ROOT / "lib" / "payload_builder.sh", lib_dir / "payload_builder.sh")
+        shutil.copy(REPO_ROOT / "lib" / "backup_naming.sh", lib_dir / "backup_naming.sh")
         shutil.copy(REPO_ROOT / "lib" / "env.sh", lib_dir / "env.sh")
 
         self.backup_fixture = {
@@ -490,6 +491,58 @@ class RollbackTest(FailurePathsMixin, unittest.TestCase):
         self.assertIn("10.0.0.1", addresses)
         self.assertNotIn("172.16.0.9", addresses)
 
+    def test_newer_apply_wins_over_older_safety_by_timestamp(self):
+        # Newer Apply backup (20260103) + older safety backup (20260102) → Apply wins.
+        # This verifies timestamp-based selection, not lexicographic order.
+        backup_dir = self.directory / "access_list_backups"
+        # Newer Apply backup with distinct IP
+        newer_apply = dict(self.backup_fixture, clients=[{"directive": "deny", "address": "10.10.10.10"}])
+        (backup_dir / "access_list_2_20260103_150000.json").write_text(json.dumps(newer_apply))
+        # Older safety backup with different IP
+        older_safety = dict(self.backup_fixture, clients=[{"directive": "deny", "address": "172.16.0.9"}])
+        (backup_dir / "access_list_2_before_rollback_20260102_120000.json").write_text(json.dumps(older_safety))
+        result = self.run_rollback()
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        addresses = {c["address"] for c in self.updates[0]["clients"]}
+        self.assertIn("10.10.10.10", addresses)
+        self.assertNotIn("172.16.0.9", addresses)
+
+    def test_only_safety_backups_gives_clear_error(self):
+        # When only before_rollback backups exist, default selection must fail with a clear error.
+        backup_dir = self.directory / "access_list_backups"
+        # Remove the Apply backup created in setUp
+        for f in backup_dir.glob("access_list_2_*.json"):
+            if "before_rollback" not in f.name:
+                f.unlink()
+        # Add only a safety backup
+        safety = dict(self.backup_fixture, clients=[{"directive": "deny", "address": "172.16.0.9"}])
+        (backup_dir / "access_list_2_before_rollback_20260102_000000.json").write_text(json.dumps(safety))
+        result = self.run_rollback()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("No backup files found", result.stderr)
+
+    def test_explicit_path_resolution(self):
+        # Explicit absolute path to a backup file works.
+        backup_dir = self.directory / "access_list_backups"
+        explicit_backup = dict(self.backup_fixture, clients=[{"directive": "deny", "address": "192.168.99.1"}])
+        explicit_file = backup_dir / "access_list_2_20260105_090000.json"
+        explicit_file.write_text(json.dumps(explicit_backup))
+        result = self.run_rollback(str(explicit_file))
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        addresses = {c["address"] for c in self.updates[0]["clients"]}
+        self.assertIn("192.168.99.1", addresses)
+
+    def test_explicit_name_resolution(self):
+        # Bare filename (no path) resolves inside BACKUP_DIR.
+        backup_dir = self.directory / "access_list_backups"
+        named_backup = dict(self.backup_fixture, clients=[{"directive": "deny", "address": "192.168.88.1"}])
+        named_file = "access_list_2_20260106_100000.json"
+        (backup_dir / named_file).write_text(json.dumps(named_backup))
+        result = self.run_rollback(named_file)
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        addresses = {c["address"] for c in self.updates[0]["clients"]}
+        self.assertIn("192.168.88.1", addresses)
+
     def test_invalid_backup_json_is_logged_and_fails(self):
         bad = self.directory / "access_list_backups" / "access_list_2_20260102_000000.json"
         bad.write_text("{not json")
@@ -681,8 +734,8 @@ class ScriptConfigFailureTest(unittest.TestCase):
     """Each real script rejects a bad .env loudly, before doing any work."""
 
     SCRIPTS = [
-        (SCRIPT, ["lib/env.sh", "lib/npm_client.sh", "lib/payload_builder.sh"]),
-        (ROLLBACK_SCRIPT, ["lib/env.sh", "lib/npm_client.sh", "lib/payload_builder.sh"]),
+        (SCRIPT, ["lib/env.sh", "lib/backup_naming.sh", "lib/npm_client.sh", "lib/payload_builder.sh"]),
+        (ROLLBACK_SCRIPT, ["lib/env.sh", "lib/backup_naming.sh", "lib/npm_client.sh", "lib/payload_builder.sh"]),
         (SCRAPE_SCRIPT, ["lib/env.sh"]),
     ]
 
