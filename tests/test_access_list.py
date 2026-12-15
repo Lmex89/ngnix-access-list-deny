@@ -290,6 +290,7 @@ class RollbackTest(FailurePathsMixin, unittest.TestCase):
         shutil.copy(ROLLBACK_SCRIPT.parent / "lib" / "npm_client.sh", lib_dir / "npm_client.sh")
         shutil.copy(ROLLBACK_SCRIPT.parent / "lib" / "env.sh", lib_dir / "env.sh")
         shutil.copy(ROLLBACK_SCRIPT.parent / "lib" / "payload_builder.sh", lib_dir / "payload_builder.sh")
+        shutil.copy(ROLLBACK_SCRIPT.parent / "lib" / "env.sh", lib_dir / "env.sh")
 
         self.backup_fixture = {
             "name": "block-up",
@@ -569,6 +570,150 @@ class ScrapeTest(unittest.TestCase):
         ips = ip_file.read_text().strip().splitlines()
         self.assertEqual(len(ips), 2)
         self.assertNotIn("999.999.999.999", ips)
+
+
+class ConfigLoaderTest(unittest.TestCase):
+    """Tests for lib/env.sh edge cases."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.directory = Path(self.temp.name)
+        lib_dir = self.directory / "lib"
+        lib_dir.mkdir()
+        shutil.copy(REPO_ROOT / "lib" / "env.sh", lib_dir / "env.sh")
+        self.addCleanup(self.temp.cleanup)
+
+    def run_loader(self, env_text, required, body=""):
+        """Write .env (if given), source env.sh, init_env, then run body."""
+        if env_text is not None:
+            (self.directory / ".env").write_bytes(env_text.encode())
+        script_path = self.directory / "test_loader.sh"
+        script_path.write_text(
+            "#!/usr/bin/env bash\n"
+            "set -Eeuo pipefail\n"
+            f'source "{self.directory}/lib/env.sh"\n'
+            f'init_env "{self.directory}" {required}\n'
+            f"{body}\n"
+        )
+        script_path.chmod(0o755)
+        return subprocess.run(
+            ["bash", str(script_path)],
+            capture_output=True, text=True, timeout=5,
+        )
+
+    def test_missing_env_file_fails_loudly(self):
+        result = self.run_loader(None, "SOME_VAR")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(".env file not found", result.stderr)
+
+    def test_unset_required_var_fails_loudly(self):
+        result = self.run_loader("SOME_VAR=hello\n", "SOME_VAR MISSING_VAR")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("MISSING_VAR", result.stderr)
+        self.assertIn("not set", result.stderr)
+
+    def test_malformed_env_lines_are_rejected(self):
+        result = self.run_loader(
+            "GOOD_VAR=hello\nthis line has no equals sign\nANOTHER_GOOD=world\n",
+            "GOOD_VAR ANOTHER_GOOD",
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Malformed line", result.stderr)
+
+    def test_export_prefix_is_rejected(self):
+        result = self.run_loader("export GOOD_VAR=hello\n", "GOOD_VAR")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Malformed line", result.stderr)
+
+    def test_blank_lines_and_comments_are_skipped(self):
+        result = self.run_loader(
+            "GOOD_VAR=hello\n   \n# comment line\nANOTHER_GOOD=world\n",
+            "GOOD_VAR ANOTHER_GOOD",
+            'echo "GOOD_VAR=$GOOD_VAR"\necho "ANOTHER_GOOD=$ANOTHER_GOOD"',
+        )
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertIn("GOOD_VAR=hello", result.stdout)
+        self.assertIn("ANOTHER_GOOD=world", result.stdout)
+
+    def test_crlf_line_endings_handled(self):
+        result = self.run_loader(
+            "CRLF_VAR=value\r\nANOTHER=test\r\n", "CRLF_VAR ANOTHER",
+            'echo "CRLF_VAR=[$CRLF_VAR]"',
+        )
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertIn("CRLF_VAR=[value]", result.stdout)
+
+    def test_quote_stripping_double_quotes(self):
+        result = self.run_loader('QUOTED_VAR="hello world"\n', "QUOTED_VAR",
+                                 'echo "QUOTED_VAR=[$QUOTED_VAR]"')
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertIn("QUOTED_VAR=[hello world]", result.stdout)
+
+    def test_quote_stripping_single_quotes(self):
+        result = self.run_loader("QUOTED_VAR='hello world'\n", "QUOTED_VAR",
+                                 'echo "QUOTED_VAR=[$QUOTED_VAR]"')
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertIn("QUOTED_VAR=[hello world]", result.stdout)
+
+    def test_whitespace_trimming(self):
+        result = self.run_loader("  SPACED_VAR  =  spaced value  \n", "SPACED_VAR",
+                                 'echo "SPACED_VAR=[$SPACED_VAR]"')
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertIn("SPACED_VAR=[spaced value]", result.stdout)
+
+    def test_no_shell_expansion(self):
+        result = self.run_loader(
+            "LITERAL_VAR=$HOME/path\nCMD_VAR=$(whoami)\n", "LITERAL_VAR CMD_VAR",
+            'echo "LITERAL_VAR=[$LITERAL_VAR]"\necho "CMD_VAR=[$CMD_VAR]"',
+        )
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertIn("LITERAL_VAR=[$HOME/path]", result.stdout)
+        self.assertIn("CMD_VAR=[$(whoami)]", result.stdout)
+
+
+class ScriptConfigFailureTest(unittest.TestCase):
+    """Each real script rejects a bad .env loudly, before doing any work."""
+
+    SCRIPTS = [
+        (SCRIPT, ["lib/env.sh", "lib/npm_client.sh", "lib/payload_builder.sh"]),
+        (ROLLBACK_SCRIPT, ["lib/env.sh", "lib/npm_client.sh", "lib/payload_builder.sh"]),
+        (SCRAPE_SCRIPT, ["lib/env.sh"]),
+    ]
+
+    def run_script(self, script, libs, env_text):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            shutil.copy(script, directory / script.name)
+            (directory / "lib").mkdir()
+            for lib in libs:
+                shutil.copy(REPO_ROOT / lib, directory / lib)
+            if env_text is not None:
+                (directory / ".env").write_text(env_text)
+            return subprocess.run(
+                ["bash", str(directory / script.name)],
+                capture_output=True, text=True, timeout=10,
+            )
+
+    def test_missing_env_file_fails_in_every_script(self):
+        for script, libs in self.SCRIPTS:
+            with self.subTest(script=script.name):
+                result = self.run_script(script, libs, None)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(".env file not found", result.stderr)
+
+    def test_malformed_env_fails_in_every_script(self):
+        for script, libs in self.SCRIPTS:
+            with self.subTest(script=script.name):
+                result = self.run_script(script, libs, "not a valid line\n")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Malformed line", result.stderr)
+
+    def test_unset_required_var_fails_in_every_script(self):
+        for script, libs in self.SCRIPTS:
+            with self.subTest(script=script.name):
+                result = self.run_script(script, libs, "UNRELATED=1\n")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("is not set", result.stderr)
 
 
 if __name__ == "__main__":

@@ -4,6 +4,7 @@
 # Does NOT pin PATH (that lives in lib/npm_client.sh).
 
 # Load KEY=VALUE lines from a file without any shell expansion.
+# Blank lines and comments are skipped; any other line returns 1.
 load_env_file() {
   local env_file="$1"
   local line key value
@@ -11,10 +12,12 @@ load_env_file() {
   while IFS= read -r line || [[ -n "$line" ]]; do
     line="${line%$'\r'}"
 
-    [[ -z "$line" || "$line" =~ ^[[:space:]]*# ]] && continue
+    [[ "$line" =~ ^[[:space:]]*(#|$) ]] && continue
 
+    # Reject anything that is not KEY=VALUE (stray text, "export KEY=..." prefix)
     if [[ ! "$line" =~ ^[[:space:]]*[A-Za-z_][A-Za-z0-9_]*[[:space:]]*= ]]; then
-      continue
+      echo "Error: Malformed line in $env_file: $line" >&2
+      return 1
     fi
 
     key="${line%%=*}"

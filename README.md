@@ -78,6 +78,13 @@ Your Nginx Proxy Manager access list is now updated with new deny rules and full
 - `FILTER_PATTERN` — Regex to match suspicious entries; example: `bot|crawl|wp|env|.git|config.js|aws|docker`
 - `LINES_TO_READ` — Number of recent log lines to process in each run (e.g., `200`)
 
+### `.env` format
+
+Every non-blank, non-comment line must be `KEY=VALUE` (optional surrounding quotes are stripped;
+values are never shell-expanded). Any other line, including an `export KEY=VALUE` prefix, makes
+the scripts abort with `Malformed line in …`. Missing `.env` or an unset required variable also
+aborts with a clear error.
+
 ### Filter Pattern Tips
 
 - Match request paths: `wp-admin|env.local|config.php`

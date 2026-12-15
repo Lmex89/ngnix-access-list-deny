@@ -80,6 +80,10 @@ temp copy of the repo if you must not pollute it.
   that script's `init_env "$SCRIPT_DIR" VAR…` call.
   - Reader requires: `DOCKER_CONTAINER_NAME`, `DOCKER_CONTAINER_LOG`, `FILTER_PATTERN`, `LINES_TO_READ`
   - `ngnix.sh` / rollback require: `NPM_URL`, `NPM_EMAIL`, `NPM_PASSWORD`, `ACCESS_LIST_ID`
+- `.env` parsing is strict: every non-blank, non-comment line must be `KEY=VALUE`. Anything else
+  (stray text, an `export KEY=…` prefix) aborts the script with `Malformed line`. Check for such
+  lines before deploying: they used to be skipped silently and now break the cron run.
+  `init_env` returns 1, so the script aborts under `set -e` and its ERR trap fires.
 
 ## Do not read or glob these
 
