@@ -30,6 +30,7 @@ no build system, no CI.
 | Roll back latest backup | `bash bin/rollback_access_list.sh` |
 | Roll back a specific backup | `bash bin/rollback_access_list.sh access_list_2_YYYYMMDD_HHMMSS.json` |
 | Run unit tests (Python, mock HTTP server) | `python3 -m unittest tests/test_access_list.py` |
+| Run all quality checks (syntax, lint, format, tests) | `bash scripts/lint.sh` |
 
 Tests cover all three pipeline stages against a local mock HTTP server: Apply
 (`AccessListUpdateTest` — deny ordering, allow-all preservation, dedupe, password blanking,
@@ -39,7 +40,15 @@ preservation, payload structure, dedupe, backup-order preservation), and Scrape
 also share failure-path tests (`FailurePathsMixin` — auth failure, GET/PUT non-200, curl
 timeout, unreachable server; each must fail loudly, leave a status record, and never PUT).
 
-Verification (no CI exists, `shellcheck` is **not** installed):
+## Coding standards
+
+See [docs/CODING_STANDARDS.md](docs/CODING_STANDARDS.md) for coding conventions, style rules, and quality checks.
+
+## Verification
+
+Run `bash scripts/lint.sh` to check syntax, lint, format, and tests. If `shellcheck` or `shfmt` are missing, the script tells you how to install them.
+
+Legacy syntax check (no longer needed):
 
 ```bash
 bash -n bin/main.sh bin/ngnix.sh bin/rollback_access_list.sh bin/logs_reader_access_list.sh
