@@ -21,7 +21,7 @@ export PATH="/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
 log_status() {
   local message="$1"
   [[ -n "${STATUS_LOG:-}" ]] || return 0
-  printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$message" >> "$STATUS_LOG"
+  printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$message" >>"$STATUS_LOG"
 }
 
 # ---------------------------------------------------------------------------
@@ -73,11 +73,15 @@ api_request() {
 # ---------------------------------------------------------------------------
 authenticate() {
   local login_data
+  # shellcheck disable=SC2154
   login_data=$(jq -n --arg id "$NPM_EMAIL" --arg secret "$NPM_PASSWORD" \
     '{"identity": $id, "secret": $secret}')
 
+  # shellcheck disable=SC2154
   api_request POST "$NPM_URL/tokens" "$login_data" || {
+    # shellcheck disable=SC2154
     echo "ERROR: Failed to obtain authentication token from $NPM_URL" >&2
+    # shellcheck disable=SC2154
     log_status "ERROR: Failed to obtain authentication token from $NPM_URL"
     return 1
   }
@@ -99,6 +103,7 @@ authenticate() {
 # Fetch access list with expand
 # ---------------------------------------------------------------------------
 fetch_access_list() {
+  # shellcheck disable=SC2154
   api_request GET "$NPM_URL/nginx/access-lists/$ACCESS_LIST_ID?expand=clients,items" || return 1
 
   if [[ "$HTTP_CODE" -ne 200 ]]; then
@@ -107,7 +112,7 @@ fetch_access_list() {
     return 1
   fi
 
-  if [[ -z "$BODY" || "$BODY" == "null" ]] || ! jq -e 'type == "object"' <<< "$BODY" >/dev/null 2>&1; then
+  if [[ -z "$BODY" || "$BODY" == "null" ]] || ! jq -e 'type == "object"' <<<"$BODY" >/dev/null 2>&1; then
     echo "ERROR: Invalid response from access list API" >&2
     log_status "ERROR: Invalid response from access list API"
     return 1
@@ -144,11 +149,14 @@ write_backup() {
   local json_content="$1"
   local suffix="${2:-}"
 
+  # shellcheck disable=SC2154
   mkdir -p "$BACKUP_DIR"
-  local backup_file="$BACKUP_DIR/access_list_${ACCESS_LIST_ID}${suffix}_$(date '+%Y%m%d_%H%M%S').json"
+  local backup_file
+  # shellcheck disable=SC2154
+  backup_file="$BACKUP_DIR/access_list_${ACCESS_LIST_ID}${suffix}_$(date '+%Y%m%d_%H%M%S').json"
   local tmp_file="$backup_file.tmp"
 
-  if ! printf '%s\n' "$json_content" | jq . > "$tmp_file"; then
+  if ! printf '%s\n' "$json_content" | jq . >"$tmp_file"; then
     rm -f "$tmp_file"
     echo "ERROR: Failed to write backup $backup_file" >&2
     log_status "ERROR: Failed to write backup $backup_file"

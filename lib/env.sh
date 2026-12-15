@@ -33,7 +33,7 @@ load_env_file() {
     fi
 
     export "$key=$value"
-  done < "$env_file"
+  done <"$env_file"
 }
 
 # Exit 1 if any named variable is unset or empty.
