@@ -42,6 +42,14 @@ print_usage() {
 # Fetch adapters
 # ---------------------------------------------------------------------------
 fetch_from_docker() {
+  # Verify container exists and is running before attempting grep.
+  # docker exec returns exit 1 for both "container missing" and "grep no-match",
+  # so we must check container health first to distinguish them.
+  if ! docker container inspect "${DOCKER_CONTAINER_NAME}" >/dev/null 2>&1; then
+    echo "Error: Container '${DOCKER_CONTAINER_NAME}' not found or not running" >&2
+    return 1
+  fi
+  
   # Run grep inside Docker container. Capture output and exit code separately
   # so we can distinguish grep exit 1 (no matches) from docker failure.
   local grep_output
@@ -49,11 +57,11 @@ fetch_from_docker() {
   
   grep_output=$(docker exec "${DOCKER_CONTAINER_NAME}" bash -c "grep -hiE '${FILTER_PATTERN}' ${DOCKER_CONTAINER_LOG} 2>/dev/null" 2>/dev/null) || grep_exit=$?
   
-  # grep exit 1 = no matches (not an error)
+  # grep exit 1 = no matches (not an error); container already verified above
   if [[ $grep_exit -eq 1 ]]; then
     grep_output=""
   elif [[ $grep_exit -gt 1 ]]; then
-    # grep error or docker exec failure
+    # grep error or unexpected docker exec failure
     echo "Failed to read logs from container: ${DOCKER_CONTAINER_NAME}" >&2
     return 1
   fi

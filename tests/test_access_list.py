@@ -822,16 +822,20 @@ class ScrapeTest(unittest.TestCase):
 
     def test_docker_adapter_fake_docker(self):
         # Fake docker on PATH, no file arg → exercises Docker branch.
-        # The fake docker prints fixture log lines to stdout.
+        # The fake docker handles both 'container inspect' and 'exec' commands.
         fake_bin = self.directory / "fake_bin"
         fake_bin.mkdir()
         fake_docker = fake_bin / "docker"
         fake_docker.write_text(
             "#!/usr/bin/env bash\n"
-            "# Fake docker: ignore args, print fixture log lines\n"
-            "echo '[Client 10.0.0.1] denied'\n"
-            "echo '[Client 10.0.0.2] denied'\n"
-            "exit 0\n"
+            "# Fake docker: handle container inspect and exec\n"
+            "if [[ \"$1\" == \"container\" && \"$2\" == \"inspect\" ]]; then\n"
+            "  exit 0  # Container exists\n"
+            "elif [[ \"$1\" == \"exec\" ]]; then\n"
+            "  echo '[Client 10.0.0.1] denied'\n"
+            "  echo '[Client 10.0.0.2] denied'\n"
+            "  exit 0\n"
+            "fi\n"
         )
         fake_docker.chmod(0o755)
 
@@ -850,15 +854,18 @@ class ScrapeTest(unittest.TestCase):
         self.assertIn("10.0.0.2", ips)
 
     def test_docker_failure_fails_loudly(self):
-        # Fake docker that exits 125 (daemon failure) → Scrape fails loudly.
-        # Exit 125 is docker's "cannot connect to daemon" code, distinct from grep exit 1.
+        # Fake docker that fails 'container inspect' (container missing) → Scrape fails loudly.
+        # This tests the pre-flight check that distinguishes "container missing" from "grep no-match".
         fake_bin = self.directory / "fake_bin"
         fake_bin.mkdir()
         fake_docker = fake_bin / "docker"
         fake_docker.write_text(
             "#!/usr/bin/env bash\n"
-            "echo 'Error: Cannot connect to Docker daemon' >&2\n"
-            "exit 125\n"
+            "# Fake docker: fail container inspect (container missing)\n"
+            "if [[ \"$1\" == \"container\" && \"$2\" == \"inspect\" ]]; then\n"
+            "  echo 'Error: No such container' >&2\n"
+            "  exit 1\n"
+            "fi\n"
         )
         fake_docker.chmod(0o755)
 
@@ -869,18 +876,22 @@ class ScrapeTest(unittest.TestCase):
             env=env,
         )
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("Failed to read logs from container", result.stderr)
+        self.assertIn("not found or not running", result.stderr)
 
     def test_docker_zero_matches_does_not_abort(self):
         # Docker mode: grep finds no matches (exit 1) → must not abort pipeline.
-        # docker exec returns grep's exit code, so fake docker exits 1.
+        # Fake docker passes container inspect but exec exits 1 (grep no-match).
         fake_bin = self.directory / "fake_bin"
         fake_bin.mkdir()
         fake_docker = fake_bin / "docker"
         fake_docker.write_text(
             "#!/usr/bin/env bash\n"
-            "# Fake docker: simulate grep finding no matches (exit 1)\n"
-            "exit 1\n"
+            "# Fake docker: pass container inspect, but exec exits 1 (grep no-match)\n"
+            "if [[ \"$1\" == \"container\" && \"$2\" == \"inspect\" ]]; then\n"
+            "  exit 0  # Container exists\n"
+            "elif [[ \"$1\" == \"exec\" ]]; then\n"
+            "  exit 1  # grep found no matches\n"
+            "fi\n"
         )
         fake_docker.chmod(0o755)
 
@@ -896,6 +907,35 @@ class ScrapeTest(unittest.TestCase):
         if ip_file.exists():
             ips = ip_file.read_text().strip()
             self.assertEqual(ips, "")
+
+    def test_combined_fixture_new_already_listed_and_malformed(self):
+        # Combined fixture: new IPs + already-listed IPs + malformed IPs.
+        # Only new, well-formed IPs should be appended (dedupe + validation in one test).
+        # This satisfies AC: "new + already-listed + malformed IPs → only new well-formed IPs appended"
+        ip_file = self.directory / "client_ips.txt"
+        ip_file.write_text("203.0.113.5\n")  # Already listed
+
+        fixture = self.directory / "fixture.log"
+        fixture.write_text(
+            "[Client 203.0.113.5] already listed, should not duplicate\n"
+            "[Client 198.51.100.2] new valid IP, should be appended\n"
+            "[Client 999.999.999.999] malformed, should be rejected\n"
+            "[Client 10.0.0.1] another new valid IP, should be appended\n"
+        )
+
+        result = self.run_scrape(str(fixture))
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+
+        ips = ip_file.read_text().strip().splitlines()
+        # Should contain: 203.0.113.5 (existing), 198.51.100.2 (new), 10.0.0.1 (new)
+        # Should NOT contain: 999.999.999.999 (malformed)
+        self.assertEqual(len(ips), 3)
+        self.assertIn("203.0.113.5", ips)
+        self.assertIn("198.51.100.2", ips)
+        self.assertIn("10.0.0.1", ips)
+        self.assertNotIn("999.999.999.999", ips)
+        # 203.0.113.5 should appear exactly once (no duplicate)
+        self.assertEqual(ips.count("203.0.113.5"), 1)
 
 
 class ConfigLoaderTest(unittest.TestCase):
