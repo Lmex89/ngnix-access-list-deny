@@ -8,7 +8,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 
-SCRIPT = Path(__file__).resolve().parents[1] / "ngnix.sh"
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = REPO_ROOT / "ngnix.sh"
+ROLLBACK_SCRIPT = REPO_ROOT / "rollback_access_list.sh"
+SCRAPE_SCRIPT = REPO_ROOT / "logs_reader_access_list.sh"
 
 
 class AccessListUpdateTest(unittest.TestCase):
@@ -105,6 +108,195 @@ class AccessListUpdateTest(unittest.TestCase):
     def test_dry_run_does_not_update_access_list(self):
         self.run_update("198.51.100.1\n", "--dry-run")
         self.assertEqual(self.updates, [])
+
+
+class RollbackTest(unittest.TestCase):
+    """Harness for rollback_access_list.sh against a mock NPM."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.directory = Path(self.temp.name)
+        shutil.copy(ROLLBACK_SCRIPT, self.directory / "rollback_access_list.sh")
+
+        self.backup_fixture = {
+            "name": "block-up",
+            "satisfy_any": True,
+            "pass_auth": True,
+            "items": [{"username": "admin", "password": "masked"}],
+            "clients": [
+                {"directive": "allow", "address": "all"},
+                {"directive": "deny", "address": "10.0.0.1"},
+            ],
+        }
+
+        self.current = {
+            "name": "block-up",
+            "satisfy_any": True,
+            "pass_auth": True,
+            "items": [{"username": "admin", "password": "masked"}],
+            "clients": [
+                {"directive": "allow", "address": "all"},
+                {"directive": "deny", "address": "10.0.0.1"},
+                {"directive": "deny", "address": "192.168.1.1"},
+            ],
+        }
+
+        self.updates = []
+        test = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def respond(self, data):
+                data = json.dumps(data).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                self.respond({"token": "test-token"})
+
+            def do_GET(self):
+                self.respond(test.current)
+
+            def do_PUT(self):
+                test.updates.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+                self.respond(test.updates[-1])
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.addCleanup(self.temp.cleanup)
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.thread.join)
+        self.addCleanup(self.server.shutdown)
+
+        (self.directory / ".env").write_text(
+            f"NPM_URL=http://127.0.0.1:{self.server.server_port}/api\n"
+            "NPM_EMAIL=test@example.invalid\nNPM_PASSWORD=test\nACCESS_LIST_ID=2\n"
+        )
+
+        # Create backup dir with fixture
+        backup_dir = self.directory / "access_list_backups"
+        backup_dir.mkdir()
+        backup_file = backup_dir / "access_list_2_20260101_120000.json"
+        backup_file.write_text(json.dumps(self.backup_fixture, indent=2))
+
+    def run_rollback(self, *args):
+        return subprocess.run(
+            ["bash", str(self.directory / "rollback_access_list.sh"), *args],
+            capture_output=True, text=True, timeout=10,
+        )
+
+    def test_rollback_restores_backup_with_password_blanking(self):
+        result = self.run_rollback()
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertEqual(len(self.updates), 1)
+        update = self.updates[0]
+        # Password blanking: API never returns passwords
+        self.assertEqual(update["items"], [{"username": "admin", "password": ""}])
+
+    def test_rollback_preserves_allow_all(self):
+        # Backup without allow-all
+        self.backup_fixture["clients"] = [{"directive": "deny", "address": "10.0.0.1"}]
+        backup_dir = self.directory / "access_list_backups"
+        backup_file = backup_dir / "access_list_2_20260101_120000.json"
+        backup_file.write_text(json.dumps(self.backup_fixture, indent=2))
+
+        result = self.run_rollback()
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        update = self.updates[0]
+        directives = [c["directive"] for c in update["clients"]]
+        self.assertIn("allow", directives)
+        # Verify allow-all is present
+        allow_all = [c for c in update["clients"] if c["directive"] == "allow" and c["address"] == "all"]
+        self.assertEqual(len(allow_all), 1)
+
+    def test_rollback_sends_correct_payload_structure(self):
+        result = self.run_rollback()
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        update = self.updates[0]
+        self.assertEqual(update["name"], self.backup_fixture["name"])
+        self.assertEqual(update["satisfy_any"], self.backup_fixture["satisfy_any"])
+        self.assertEqual(update["pass_auth"], self.backup_fixture["pass_auth"])
+
+
+class ScrapeTest(unittest.TestCase):
+    """Harness for logs_reader_access_list.sh with fixture log files, no Docker."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.directory = Path(self.temp.name)
+        shutil.copy(SCRAPE_SCRIPT, self.directory / "logs_reader_access_list.sh")
+        self.addCleanup(self.temp.cleanup)
+
+        (self.directory / ".env").write_text(
+            "DOCKER_CONTAINER_NAME=fake\n"
+            "DOCKER_CONTAINER_LOG=/var/log/fake.log\n"
+            "FILTER_PATTERN=denied\n"
+            "LINES_TO_READ=1000\n"
+        )
+
+    def run_scrape(self, *args):
+        return subprocess.run(
+            ["bash", str(self.directory / "logs_reader_access_list.sh"), *args],
+            capture_output=True, text=True, timeout=10,
+        )
+
+    def test_scrape_extracts_client_ips_from_fixture_log(self):
+        fixture = self.directory / "fixture.log"
+        fixture.write_text(
+            "2026-01-01 some log line\n"
+            "[Client 203.0.113.5] denied access\n"
+            "normal log line\n"
+            "[Client 198.51.100.2] blocked\n"
+            "[Client 203.0.113.5] duplicate should be deduped\n"
+        )
+
+        result = self.run_scrape(str(fixture))
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+
+        ip_file = self.directory / "client_ips.txt"
+        self.assertTrue(ip_file.exists())
+        ips = ip_file.read_text().strip().splitlines()
+        self.assertIn("203.0.113.5", ips)
+        self.assertIn("198.51.100.2", ips)
+        # Deduplication: 203.0.113.5 appears once
+        self.assertEqual(ips.count("203.0.113.5"), 1)
+
+    def test_scrape_does_not_add_duplicate_to_existing_blocklist(self):
+        ip_file = self.directory / "client_ips.txt"
+        ip_file.write_text("203.0.113.5\n")
+
+        fixture = self.directory / "fixture.log"
+        fixture.write_text("[Client 203.0.113.5] denied\n[Client 198.51.100.2] denied\n")
+
+        result = self.run_scrape(str(fixture))
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+
+        ips = ip_file.read_text().strip().splitlines()
+        self.assertIn("203.0.113.5", ips)
+        self.assertIn("198.51.100.2", ips)
+        self.assertEqual(len(ips), 2)
+
+    def test_scrape_skips_malformed_ips(self):
+        fixture = self.directory / "fixture.log"
+        fixture.write_text(
+            "[Client 203.0.113.5] ok\n"
+            "[Client 999.999.999.999] malformed\n"
+            "[Client 198.51.100.2] ok\n"
+        )
+
+        result = self.run_scrape(str(fixture))
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+
+        ip_file = self.directory / "client_ips.txt"
+        ips = ip_file.read_text().strip().splitlines()
+        self.assertEqual(len(ips), 2)
+        self.assertNotIn("999.999.999.999", ips)
 
 
 if __name__ == "__main__":
