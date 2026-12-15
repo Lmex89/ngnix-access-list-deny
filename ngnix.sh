@@ -9,21 +9,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/lib/npm_client.sh"
 
 # ---------------------------------------------------------------------------
-# Load environment variables from .env file
+# Load environment variables from .env file and validate required variables
 # ---------------------------------------------------------------------------
-ENV_FILE="$SCRIPT_DIR/.env"
-if [[ ! -f "$ENV_FILE" ]]; then
-  echo "Error: .env file not found at $ENV_FILE" >&2
-  echo "Please copy .env.example to .env and fill in the values" >&2
-  exit 1
-fi
-
-load_env_file "$ENV_FILE"
-
-# ---------------------------------------------------------------------------
-# Validate required variables
-# ---------------------------------------------------------------------------
-validate_env NPM_URL NPM_EMAIL NPM_PASSWORD ACCESS_LIST_ID
+load_config "$SCRIPT_DIR" NPM_URL NPM_EMAIL NPM_PASSWORD ACCESS_LIST_ID
 
 # ---------------------------------------------------------------------------
 # Script-specific paths

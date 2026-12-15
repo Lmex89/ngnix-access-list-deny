@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+# lib/config_loader.sh - Shared configuration loader module
+# Sourced by all three pipeline scripts (directly or via npm_client.sh)
+#
+# Provides:
+#   load_env_file <file>    - Parse .env with no shell expansion
+#   validate_env <var>...   - Validate required vars are set
+#   load_config <dir> <var>... - Convenience: check .env exists, load, validate
+
+# ---------------------------------------------------------------------------
+# Environment loading (no shell expansion)
+# ---------------------------------------------------------------------------
+load_env_file() {
+  local env_file="$1"
+  local line key value
+
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
+
+    [[ -z "$line" || "$line" =~ ^[[:space:]]*# ]] && continue
+
+    if [[ ! "$line" =~ ^[[:space:]]*[A-Za-z_][A-Za-z0-9_]*[[:space:]]*= ]]; then
+      continue
+    fi
+
+    key="${line%%=*}"
+    value="${line#*=}"
+
+    key="${key#${key%%[![:space:]]*}}"
+    key="${key%${key##*[![:space:]]}}"
+    value="${value#${value%%[![:space:]]*}}"
+    value="${value%${value##*[![:space:]]}}"
+
+    if [[ "$value" =~ ^\".*\"$ || "$value" =~ ^\'.*\'$ ]]; then
+      value="${value:1:${#value}-2}"
+    fi
+
+    export "$key=$value"
+  done < "$env_file"
+}
+
+# ---------------------------------------------------------------------------
+# Environment validation
+# ---------------------------------------------------------------------------
+validate_env() {
+  local required_vars=("$@")
+  for var in "${required_vars[@]}"; do
+    if [[ -z "${!var:-}" ]]; then
+      echo "Error: Required environment variable $var is not set" >&2
+      exit 1
+    fi
+  done
+}
+
+# ---------------------------------------------------------------------------
+# Convenience: load config with uniform error handling
+# ---------------------------------------------------------------------------
+# Usage: load_config <script_dir> <required_var>...
+# Checks .env exists, loads it, validates required vars
+load_config() {
+  local script_dir="$1"
+  shift
+  local required_vars=("$@")
+
+  local env_file="$script_dir/.env"
+  if [[ ! -f "$env_file" ]]; then
+    echo "Error: .env file not found at $env_file" >&2
+    echo "Please copy .env.example to .env and fill in the values" >&2
+    exit 1
+  fi
+
+  load_env_file "$env_file"
+  validate_env "${required_vars[@]}"
+}

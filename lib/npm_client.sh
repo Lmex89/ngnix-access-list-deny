@@ -6,49 +6,10 @@
 export PATH="/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
 
 # ---------------------------------------------------------------------------
-# Environment loading (no shell expansion)
+# Source config loader module (provides load_env_file, validate_env, load_config)
 # ---------------------------------------------------------------------------
-load_env_file() {
-  local env_file="$1"
-  local line key value
-
-  while IFS= read -r line || [[ -n "$line" ]]; do
-    line="${line%$'\r'}"
-
-    [[ -z "$line" || "$line" =~ ^[[:space:]]*# ]] && continue
-
-    if [[ ! "$line" =~ ^[[:space:]]*[A-Za-z_][A-Za-z0-9_]*[[:space:]]*= ]]; then
-      continue
-    fi
-
-    key="${line%%=*}"
-    value="${line#*=}"
-
-    key="${key#${key%%[![:space:]]*}}"
-    key="${key%${key##*[![:space:]]}}"
-    value="${value#${value%%[![:space:]]*}}"
-    value="${value%${value##*[![:space:]]}}"
-
-    if [[ "$value" =~ ^\".*\"$ || "$value" =~ ^\'.*\'$ ]]; then
-      value="${value:1:${#value}-2}"
-    fi
-
-    export "$key=$value"
-  done < "$env_file"
-}
-
-# ---------------------------------------------------------------------------
-# Environment validation
-# ---------------------------------------------------------------------------
-validate_env() {
-  local required_vars=("$@")
-  for var in "${required_vars[@]}"; do
-    if [[ -z "${!var:-}" ]]; then
-      echo "Error: Required environment variable $var is not set" >&2
-      exit 1
-    fi
-  done
-}
+# shellcheck source=config_loader.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/config_loader.sh"
 
 # ---------------------------------------------------------------------------
 # Status logging (optional - only logs if STATUS_LOG is set)
