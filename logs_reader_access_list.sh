@@ -112,7 +112,7 @@ main() {
   if [[ $# -gt 0 ]]; then
     input_file="$1"
   else
-    if ! docker exec "${DOCKER_CONTAINER_NAME}" grep -iE "${FILTER_PATTERN}" "${DOCKER_CONTAINER_LOG}" | tail -n "${LINES_TO_READ}" > "$output_file"; then
+    if ! docker exec "${DOCKER_CONTAINER_NAME}" bash -c "grep -hiE '${FILTER_PATTERN}' ${DOCKER_CONTAINER_LOG} 2>/dev/null" | tail -n "${LINES_TO_READ}" > "$output_file"; then
       echo "Failed to read logs from container: ${DOCKER_CONTAINER_NAME}" >&2
       exit 1
     fi
