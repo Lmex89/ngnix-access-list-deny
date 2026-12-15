@@ -77,11 +77,7 @@ class AccessListUpdateTest(FailurePathsMixin, unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.directory = Path(self.temp.name)
         shutil.copy(SCRIPT, self.directory / "ngnix.sh")
-        lib_dir = self.directory / "lib"
-        lib_dir.mkdir()
-        shutil.copy(SCRIPT.parent / "lib" / "npm_client.sh", lib_dir / "npm_client.sh")
-        shutil.copy(SCRIPT.parent / "lib" / "env.sh", lib_dir / "env.sh")
-        shutil.copy(SCRIPT.parent / "lib" / "payload_builder.sh", lib_dir / "payload_builder.sh")
+        shutil.copytree(SCRIPT.parent / "lib", self.directory / "lib")
         self.current = {
             "name": "block-up",
             "satisfy_any": True,
