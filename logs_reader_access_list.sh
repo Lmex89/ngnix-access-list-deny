@@ -4,55 +4,11 @@ set -Eeuo pipefail
 trap 'echo "ERROR: $(basename "$0") failed at line $LINENO" >&2' ERR
 
 # ---------------------------------------------------------------------------
-# Load environment variables from .env file
+# Load .env and validate required variables (shared loader; no PATH pinning)
 # ---------------------------------------------------------------------------
-ENV_FILE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/.env"
-if [[ ! -f "$ENV_FILE" ]]; then
-  echo "Error: .env file not found at $ENV_FILE" >&2
-  echo "Please copy .env.example to .env and fill in the values" >&2
-  exit 1
-fi
-
-load_env_file() {
-  local env_file="$1"
-  local line key value
-
-  while IFS= read -r line || [[ -n "$line" ]]; do
-    line="${line%$'\r'}"
-
-    [[ -z "$line" || "$line" =~ ^[[:space:]]*# ]] && continue
-
-    if [[ ! "$line" =~ ^[[:space:]]*[A-Za-z_][A-Za-z0-9_]*[[:space:]]*= ]]; then
-      continue
-    fi
-
-    key="${line%%=*}"
-    value="${line#*=}"
-
-    key="${key#${key%%[![:space:]]*}}"
-    key="${key%${key##*[![:space:]]}}"
-    value="${value#${value%%[![:space:]]*}}"
-    value="${value%${value##*[![:space:]]}}"
-
-    if [[ "$value" =~ ^\".*\"$ || "$value" =~ ^\'.*\'$ ]]; then
-      value="${value:1:${#value}-2}"
-    fi
-
-    export "$key=$value"
-  done < "$env_file"
-}
-
-load_env_file "$ENV_FILE"
-
-# ---------------------------------------------------------------------------
-# Validate required variables
-# ---------------------------------------------------------------------------
-for var in DOCKER_CONTAINER_NAME DOCKER_CONTAINER_LOG FILTER_PATTERN LINES_TO_READ; do
-  if [[ -z "${!var:-}" ]]; then
-    echo "Error: Required environment variable $var is not set" >&2
-    exit 1
-  fi
-done
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$SCRIPT_DIR/lib/env.sh"
+init_env "$SCRIPT_DIR" DOCKER_CONTAINER_NAME DOCKER_CONTAINER_LOG FILTER_PATTERN LINES_TO_READ
 
 # ---------------------------------------------------------------------------
 # Dependency checks

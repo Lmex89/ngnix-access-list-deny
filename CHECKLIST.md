@@ -9,12 +9,12 @@
 ## CI and Verification
 - [ ] Add a CI workflow to run `shellcheck` on all `*.sh` files.
 - [ ] Add `bash -n` syntax checks for all scripts.
-- [ ] Add fixture-based tests for `logs_reader_access_list.sh` using sample logs.
-- [ ] Add mocked API tests for `ngnix.sh` update payloads.
-- [ ] Add rollback tests for `rollback_access_list.sh`.
+- [x] Add fixture-based tests for `logs_reader_access_list.sh` using sample logs.
+- [x] Add mocked API tests for `ngnix.sh` update payloads.
+- [x] Add rollback tests for `rollback_access_list.sh`.
 
 ## Code Structure
-- [ ] Centralize `.env` loading so all scripts use the same loader.
+- [x] Centralize `.env` loading so all scripts use the same loader (`lib/env.sh`).
 - [ ] Refactor longer scripts to use a `main` function and small helpers.
 - [ ] Reduce duplicated logic across scripts (logging, error handling, env validation).
 
