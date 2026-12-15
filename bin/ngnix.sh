@@ -79,39 +79,28 @@ main() {
   # shellcheck disable=SC2064
   trap "rm -f '$DENY_RULES_FILE'" EXIT
 
-  # Read client_ips.txt line-by-line, validate each, skip malformed with loud warnings.
-  local valid_ips=()
-  local malformed_lines=()
-  while IFS= read -r line || [[ -n "$line" ]]; do
-    local original_line="$line"
-    # Strip trailing CR (handle CRLF line endings)
-    line="${line%$'\r'}"
-    # Skip empty lines
-    [[ -z "$line" ]] && continue
-    # Validate IPv4
-    if validate_ipv4 "$line"; then
-      valid_ips+=("$line")
-      # Warn if the original line had CRLF (we fixed it, but user should know)
-      if [[ "$original_line" != "$line" ]]; then
-        echo "WARNING: Malformed line (CRLF) in $IP_FILE: '$original_line'" >&2
-        malformed_lines+=("$original_line")
-      fi
-    else
-      malformed_lines+=("$original_line")
-      echo "WARNING: Skipping malformed IP in $IP_FILE: '$original_line'" >&2
-    fi
-  done < "$IP_FILE"
-
-  # Report malformed lines to status log
-  if [[ ${#malformed_lines[@]} -gt 0 ]]; then
-    log_status "WARNING: ${#malformed_lines[@]} malformed line(s) skipped in $IP_FILE"
+  # Validate each Blocklist line at the trust boundary; malformed lines are
+  # rejected loudly and never deleted from the Blocklist (ADR-0001).
+  local VALID_IPS_FILE
+  VALID_IPS_FILE=$(mktemp) || {
+    echo "ERROR: Failed to create temporary file" >&2
+    log_status "ERROR: Failed to create temporary file"
+    exit 1
+  }
+  # shellcheck disable=SC2064
+  trap "rm -f '$DENY_RULES_FILE' '$VALID_IPS_FILE'" EXIT
+  filter_valid_ips "$IP_FILE" "$VALID_IPS_FILE" || {
+    echo "ERROR: Failed to read IP file at $IP_FILE" >&2
+    log_status "ERROR: Failed to read IP file at $IP_FILE"
+    exit 1
+  }
+  if [[ ${#MALFORMED_LINES[@]} -gt 0 ]]; then
+    local malformed
+    log_status "WARNING: ${#MALFORMED_LINES[@]} malformed line(s) rejected in $IP_FILE"
+    for malformed in "${MALFORMED_LINES[@]}"; do
+      log_status "WARNING: Rejected malformed line: '${malformed//$'\r'/\\r}'"
+    done
   fi
-
-  # Build filtered IP list for jq (one IP per line)
-  local filtered_ips_text=""
-  for ip in "${valid_ips[@]}"; do
-    filtered_ips_text+="$ip"$'\n'
-  done
 
   # Build deny rules from validated IPs, excluding already-existing denies
   jq -Rsc --argjson existing "$CURRENT_DENY_IPS_JSON" '
@@ -119,7 +108,7 @@ main() {
     | map(select(length > 0))
     | map(select(. as $ip | ($existing | index($ip) | not)))
     | map({directive:"deny", address:.})
-  ' <<<"$filtered_ips_text" >"$DENY_RULES_FILE" 2>&1 || {
+  ' "$VALID_IPS_FILE" >"$DENY_RULES_FILE" 2>&1 || {
     local jq_error
     jq_error=$(cat "$DENY_RULES_FILE")
     echo "ERROR: Failed to process deny rules from $IP_FILE" >&2

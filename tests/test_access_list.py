@@ -281,83 +281,86 @@ class AccessListUpdateTest(FailurePathsMixin, unittest.TestCase):
 
     # --- Ticket #13: Apply validates Blocklist at trust boundary ---
 
-    def test_apply_rejects_crlf_lines(self):
-        # CRLF remnants from Windows editors must not become deny rules.
-        (self.directory / "client_ips.txt").write_bytes(b"198.51.100.1\r\n203.0.113.50\r\n")
+    def run_apply_with_blocklist(self, content):
+        """Write raw Blocklist bytes/text, run Apply, return (result, applied denies)."""
+        path = self.directory / "client_ips.txt"
+        if isinstance(content, bytes):
+            path.write_bytes(content)
+        else:
+            path.write_text(content)
         result = subprocess.run(
             ["bash", str(self.directory / "bin" / "ngnix.sh")],
-            capture_output=True, text=True, timeout=10,
+            capture_output=True, text=True, errors="replace", timeout=10,
         )
         self.assertEqual(result.returncode, 0, msg=result.stderr)
+        existing = {r["address"] for r in self.current["clients"] if r["directive"] == "deny"}
+        denies = set()
+        if self.updates:
+            denies = {r["address"] for r in self.updates[0]["clients"] if r["directive"] == "deny"}
+        # Only report denies this run added (the mock list already holds some).
+        return result, denies - existing
+
+    def test_apply_rejects_crlf_lines(self):
+        # CRLF remnants from Windows editors are malformed: rejected, never applied.
+        content = b"198.51.100.1\r\n203.0.113.50\n"
+        result, denies = self.run_apply_with_blocklist(content)
         self.assertEqual(len(self.updates), 1)
-        denies = {r["address"] for r in self.updates[0]["clients"] if r["directive"] == "deny"}
-        # Only well-formed IPs (without \r) should be applied
-        self.assertIn("198.51.100.1", denies)
-        self.assertIn("203.0.113.50", denies)
-        self.assertNotIn("198.51.100.1\r", denies)
-        # Malformed lines reported
+        self.assertEqual(denies, {"203.0.113.50"})
+        self.assertIn("198.51.100.1\\r", result.stderr)
+        self.assertIn("1 malformed line(s) rejected", self.status_log_text())
+        # Append-only: Blocklist bytes untouched.
+        self.assertEqual((self.directory / "client_ips.txt").read_bytes(), content)
+
+    def test_apply_reports_bare_cr_line(self):
+        # A line holding only "\r" must be reported, not silently dropped.
+        result, denies = self.run_apply_with_blocklist(b"198.51.100.1\n\r\n")
+        self.assertEqual(denies, {"198.51.100.1"})
         self.assertIn("malformed", result.stderr.lower())
+        self.assertIn("1 malformed line(s) rejected", self.status_log_text())
 
     def test_apply_rejects_whitespace_only_lines(self):
-        # Whitespace-only lines must be skipped, not sent as deny addresses.
-        (self.directory / "client_ips.txt").write_text("198.51.100.1\n   \n\t\n203.0.113.7\n")
-        result = subprocess.run(
-            ["bash", str(self.directory / "bin" / "ngnix.sh")],
-            capture_output=True, text=True, timeout=10,
+        # Whitespace-only and padded lines are rejected and reported, not applied.
+        result, denies = self.run_apply_with_blocklist(
+            "198.51.100.1\n   \n\t\n 203.0.113.9 \n203.0.113.7\n"
         )
-        self.assertEqual(result.returncode, 0, msg=result.stderr)
         self.assertEqual(len(self.updates), 1)
-        denies = {r["address"] for r in self.updates[0]["clients"] if r["directive"] == "deny"}
-        self.assertEqual(denies, {"198.51.100.1", "203.0.113.7"})
-        # Whitespace lines reported as malformed
-        self.assertIn("malformed", result.stderr.lower())
+        self.assertEqual(denies, {"198.51.100.1"})
+        self.assertEqual(result.stderr.lower().count("rejecting malformed line"), 3)
+        self.assertIn("' 203.0.113.9 '", result.stderr)
+        self.assertIn("3 malformed line(s) rejected", self.status_log_text())
 
     def test_apply_rejects_non_ipv4_garbage(self):
         # Non-IPv4 garbage must not become deny rules.
-        (self.directory / "client_ips.txt").write_text(
+        result, denies = self.run_apply_with_blocklist(
             "198.51.100.1\nnot-an-ip\n999.999.999.999\n203.0.113.7\n"
         )
-        result = subprocess.run(
-            ["bash", str(self.directory / "bin" / "ngnix.sh")],
-            capture_output=True, text=True, timeout=10,
-        )
-        self.assertEqual(result.returncode, 0, msg=result.stderr)
         self.assertEqual(len(self.updates), 1)
-        denies = {r["address"] for r in self.updates[0]["clients"] if r["directive"] == "deny"}
-        self.assertEqual(denies, {"198.51.100.1", "203.0.113.7"})
-        self.assertNotIn("not-an-ip", denies)
-        self.assertNotIn("999.999.999.999", denies)
-        # Malformed lines reported
+        self.assertEqual(denies, {"198.51.100.1"})
         self.assertIn("not-an-ip", result.stderr)
         self.assertIn("999.999.999.999", result.stderr)
+        self.assertIn("2 malformed line(s) rejected", self.status_log_text())
 
     def test_apply_mixed_valid_and_invalid_only_applies_valid(self):
-        # Mixed fixture: only well-formed IPs become deny rules.
-        (self.directory / "client_ips.txt").write_text(
-            "198.51.100.1\ngarbage\n   \n10.0.0.1\r\n203.0.113.7\n"
+        # Mixed fixture: only well-formed IPs become deny rules; the rest are reported.
+        result, denies = self.run_apply_with_blocklist(
+            b"198.51.100.1\ngarbage\n   \n10.0.0.1\r\n203.0.113.7\n"
         )
-        result = subprocess.run(
-            ["bash", str(self.directory / "bin" / "ngnix.sh")],
-            capture_output=True, text=True, timeout=10,
-        )
-        self.assertEqual(result.returncode, 0, msg=result.stderr)
-        self.assertEqual(len(self.updates), 1)
-        denies = {r["address"] for r in self.updates[0]["clients"] if r["directive"] == "deny"}
-        self.assertEqual(denies, {"198.51.100.1", "10.0.0.1", "203.0.113.7"})
-        # Malformed lines reported in status log
-        self.assertIn("malformed", self.status_log_text().lower())
+        self.assertEqual(denies, {"198.51.100.1"})
+        self.assertEqual(result.stderr.lower().count("rejecting malformed line"), 3)
+        self.assertIn("3 malformed line(s) rejected", self.status_log_text())
+
+    def test_apply_all_malformed_blocklist_adds_no_denies(self):
+        # Every line malformed: Apply still succeeds and adds no deny rules.
+        result, denies = self.run_apply_with_blocklist("garbage\n   \n1.2.3\n")
+        self.assertEqual(denies, set())
+        self.assertEqual(result.stderr.lower().count("rejecting malformed line"), 3)
+        self.assertIn("3 malformed line(s) rejected", self.status_log_text())
 
     def test_apply_does_not_modify_blocklist_with_malformed_lines(self):
         # Append-only invariant: malformed lines are never deleted from client_ips.txt.
-        original_content = "198.51.100.1\ngarbage\n203.0.113.7\n"
-        (self.directory / "client_ips.txt").write_text(original_content)
-        result = subprocess.run(
-            ["bash", str(self.directory / "bin" / "ngnix.sh")],
-            capture_output=True, text=True, timeout=10,
-        )
-        self.assertEqual(result.returncode, 0, msg=result.stderr)
-        # client_ips.txt must be unchanged
-        self.assertEqual((self.directory / "client_ips.txt").read_text(), original_content)
+        content = b"198.51.100.1\ngarbage\n\xff\r\n203.0.113.7\n"
+        self.run_apply_with_blocklist(content)
+        self.assertEqual((self.directory / "client_ips.txt").read_bytes(), content)
 
 
 class RollbackTest(FailurePathsMixin, unittest.TestCase):
