@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # lib/npm_client.sh - Shared NPM client functions
 # Sourced by main.sh, ngnix.sh and rollback_access_list.sh.
-# Depends on lib/env.sh (log_status): the caller must source it too.
+# Depends on lib/env.sh (log_status) and lib/backup_naming.sh (apply_backup_name,
+# safety_backup_name, used by write_backup): the caller must source both too.
 #
 # Caller contract (globals read by this module):
 #   NPM_URL, NPM_EMAIL, NPM_PASSWORD, ACCESS_LIST_ID  - from .env
@@ -141,15 +142,19 @@ write_backup() {
   local json_content="$1"
   local suffix="${2:-}"
 
-  mkdir -p "$BACKUP_DIR"
   # Suffix is a closed set: empty (apply backup) or "_before_rollback" (safety).
-  # Unknown suffixes are treated as apply backups.
   local backup_name
-  if [[ "$suffix" == "_before_rollback" ]]; then
-    backup_name=$(safety_backup_name)
-  else
-    backup_name=$(apply_backup_name)
-  fi
+  case "$suffix" in
+    "") backup_name=$(apply_backup_name) || return 1 ;;
+    _before_rollback) backup_name=$(safety_backup_name) || return 1 ;;
+    *)
+      echo "ERROR: write_backup: unknown backup suffix '$suffix'" >&2
+      log_status "ERROR: write_backup: unknown backup suffix '$suffix'"
+      return 1
+      ;;
+  esac
+
+  mkdir -p "$BACKUP_DIR"
   local backup_file
   backup_file="$BACKUP_DIR/$backup_name"
   local tmp_file="$backup_file.tmp"
