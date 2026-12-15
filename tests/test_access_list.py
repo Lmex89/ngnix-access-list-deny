@@ -780,6 +780,152 @@ class ScrapeTest(unittest.TestCase):
         self.assertEqual(len(ips), 2)
         self.assertNotIn("999.999.999.999", ips)
 
+    # --- Ticket #11: Adapter seam, zero-match handling, conditional env ---
+
+    def test_zero_match_fixture_does_not_abort(self):
+        # Fixture with no [Client ...] lines → exit 0, empty client_ips.txt.
+        # grep exit 1 (no matches) must not abort the pipeline under pipefail.
+        fixture = self.directory / "fixture.log"
+        fixture.write_text(
+            "2026-01-01 some log line\n"
+            "another normal line\n"
+            "no client IPs here at all\n"
+        )
+
+        result = self.run_scrape(str(fixture))
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+
+        ip_file = self.directory / "client_ips.txt"
+        # client_ips.txt may or may not exist; if it does, it must be empty.
+        if ip_file.exists():
+            ips = ip_file.read_text().strip()
+            self.assertEqual(ips, "")
+
+    def test_file_mode_without_docker_vars(self):
+        # .env without Docker vars, file argument → works.
+        # File mode must not demand DOCKER_CONTAINER_NAME or DOCKER_CONTAINER_LOG.
+        (self.directory / ".env").write_text(
+            "FILTER_PATTERN=denied\n"
+            "LINES_TO_READ=1000\n"
+        )
+
+        fixture = self.directory / "fixture.log"
+        fixture.write_text("[Client 203.0.113.5] denied\n")
+
+        result = self.run_scrape(str(fixture))
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+
+        ip_file = self.directory / "client_ips.txt"
+        self.assertTrue(ip_file.exists())
+        ips = ip_file.read_text().strip().splitlines()
+        self.assertIn("203.0.113.5", ips)
+
+    def run_scrape_with_fake_docker(self, inspect_script, exec_script):
+        # Fake docker on PATH; each argument is a bash snippet for that subcommand.
+        fake_bin = self.directory / "fake_bin"
+        fake_bin.mkdir(exist_ok=True)
+        fake_docker = fake_bin / "docker"
+        fake_docker.write_text(
+            "#!/usr/bin/env bash\n"
+            'if [[ "$1" == "container" && "$2" == "inspect" ]]; then\n'
+            f"  {inspect_script}\n"
+            'elif [[ "$1" == "exec" ]]; then\n'
+            f"  {exec_script}\n"
+            "fi\n"
+        )
+        fake_docker.chmod(0o755)
+        env = {**os.environ, "PATH": f"{fake_bin}:{os.environ['PATH']}"}
+        return subprocess.run(
+            ["bash", str(self.directory / "bin" / "logs_reader_access_list.sh")],
+            capture_output=True, text=True, timeout=10,
+            env=env,
+        )
+
+    RUNNING = "echo true; exit 0"
+
+    def test_docker_adapter_fake_docker(self):
+        result = self.run_scrape_with_fake_docker(
+            self.RUNNING,
+            "echo '[Client 10.0.0.1] denied'; echo '[Client 10.0.0.2] denied'; exit 0",
+        )
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        ips = (self.directory / "client_ips.txt").read_text().strip().splitlines()
+        self.assertIn("10.0.0.1", ips)
+        self.assertIn("10.0.0.2", ips)
+
+    def test_docker_failure_fails_loudly(self):
+        # Container missing: inspect fails -> Scrape fails, distinct from no-match.
+        result = self.run_scrape_with_fake_docker(
+            "echo 'Error: No such container' >&2; exit 1", "exit 0"
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("not found or not running", result.stderr)
+
+    def test_docker_stopped_container_fails_loudly(self):
+        # Container exists but is stopped: must not be mistaken for zero matches.
+        result = self.run_scrape_with_fake_docker("echo false; exit 0", "exit 1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("not found or not running", result.stderr)
+
+    def test_docker_exec_failure_fails_loudly(self):
+        # docker exec itself failing (exit 125) is a fetch error, not zero matches.
+        result = self.run_scrape_with_fake_docker(self.RUNNING, "exit 125")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Failed to read logs", result.stderr)
+
+    def test_docker_zero_matches_does_not_abort(self):
+        # grep no-match (exec exit 1) on a running container -> empty input, exit 0.
+        result = self.run_scrape_with_fake_docker(self.RUNNING, "exit 1")
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        ips = (self.directory / "client_ips.txt").read_text().strip()
+        self.assertEqual(ips, "")
+
+    def test_file_mode_needs_only_env_file(self):
+        # File mode uses neither Docker vars nor FILTER_PATTERN/LINES_TO_READ.
+        (self.directory / ".env").write_text("UNRELATED=1\n")
+        fixture = self.directory / "fixture.log"
+        fixture.write_text("[Client 203.0.113.9] denied\n")
+        result = self.run_scrape(str(fixture))
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+
+    def test_file_mode_does_not_touch_logs_txt(self):
+        logs = self.directory / "logs.txt"
+        logs.write_text("sentinel\n")
+        fixture = self.directory / "fixture.log"
+        fixture.write_text("[Client 203.0.113.9] denied\n")
+        result = self.run_scrape(str(fixture))
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertEqual(logs.read_text(), "sentinel\n")
+
+    def test_combined_fixture_new_already_listed_and_malformed(self):
+        # Combined fixture: new IPs + already-listed IPs + malformed IPs.
+        # Only new, well-formed IPs should be appended (dedupe + validation in one test).
+        # This satisfies AC: "new + already-listed + malformed IPs → only new well-formed IPs appended"
+        ip_file = self.directory / "client_ips.txt"
+        ip_file.write_text("203.0.113.5\n")  # Already listed
+
+        fixture = self.directory / "fixture.log"
+        fixture.write_text(
+            "[Client 203.0.113.5] already listed, should not duplicate\n"
+            "[Client 198.51.100.2] new valid IP, should be appended\n"
+            "[Client 999.999.999.999] malformed, should be rejected\n"
+            "[Client 10.0.0.1] another new valid IP, should be appended\n"
+        )
+
+        result = self.run_scrape(str(fixture))
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+
+        ips = ip_file.read_text().strip().splitlines()
+        # Should contain: 203.0.113.5 (existing), 198.51.100.2 (new), 10.0.0.1 (new)
+        # Should NOT contain: 999.999.999.999 (malformed)
+        self.assertEqual(len(ips), 3)
+        self.assertIn("203.0.113.5", ips)
+        self.assertIn("198.51.100.2", ips)
+        self.assertIn("10.0.0.1", ips)
+        self.assertNotIn("999.999.999.999", ips)
+        # 203.0.113.5 should appear exactly once (no duplicate)
+        self.assertEqual(ips.count("203.0.113.5"), 1)
+
 
 class ConfigLoaderTest(unittest.TestCase):
     """Tests for lib/env.sh edge cases."""
