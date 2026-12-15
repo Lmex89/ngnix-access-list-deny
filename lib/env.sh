@@ -64,3 +64,12 @@ init_env() {
   load_env_file "$env_file"
   validate_env "$@"
 }
+
+# Log a message to the status log file with timestamp.
+# Usage: log_status "message"
+# Requires: STATUS_LOG environment variable to be set
+log_status() {
+  local message="$1"
+  [[ -n "${STATUS_LOG:-}" ]] || return 0
+  printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$message" >>"$STATUS_LOG"
+}

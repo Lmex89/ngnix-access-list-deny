@@ -16,15 +16,6 @@
 export PATH="/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
 
 # ---------------------------------------------------------------------------
-# Status logging (optional - only logs if STATUS_LOG is set)
-# ---------------------------------------------------------------------------
-log_status() {
-  local message="$1"
-  [[ -n "${STATUS_LOG:-}" ]] || return 0
-  printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$message" >>"$STATUS_LOG"
-}
-
-# ---------------------------------------------------------------------------
 # HTTP wrapper with timeouts
 # ---------------------------------------------------------------------------
 # Perform an API request. Sets HTTP_CODE and BODY globals; both are reset on
