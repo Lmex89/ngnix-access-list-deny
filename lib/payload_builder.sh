@@ -47,3 +47,9 @@ build_access_list_payload() {
     end
   '
 }
+
+# Rollback wrapper: restore a backup (no new denies, backup order kept, deduped).
+# Usage: build_restore_payload '<backup_json>'
+build_restore_payload() {
+  build_access_list_payload "$1" "[]" true
+}

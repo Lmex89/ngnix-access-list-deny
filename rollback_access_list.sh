@@ -3,39 +3,19 @@ set -Eeuo pipefail
 trap 'echo "ERROR: $(basename "$0") failed at line $LINENO" >&2' ERR
 
 # ---------------------------------------------------------------------------
-# Source shared NPM client module (provides PATH, load_env_file, api_request,
-# authenticate, fetch_access_list, write_backup, log_status, etc.)
+# Source shared modules, load .env, validate required variables
 # ---------------------------------------------------------------------------
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/lib/npm_client.sh"
-
-# ---------------------------------------------------------------------------
-# Load environment variables from .env file
-# ---------------------------------------------------------------------------
-ENV_FILE="$SCRIPT_DIR/.env"
-if [[ ! -f "$ENV_FILE" ]]; then
-  echo "Error: .env file not found at $ENV_FILE" >&2
-  echo "Please copy .env.example to .env and fill in the values" >&2
-  exit 1
-fi
-
-load_env_file "$ENV_FILE"
-
-# ---------------------------------------------------------------------------
-# Validate required variables
-# ---------------------------------------------------------------------------
-validate_env NPM_URL NPM_EMAIL NPM_PASSWORD ACCESS_LIST_ID
+source "$SCRIPT_DIR/lib/env.sh"
+source "$SCRIPT_DIR/lib/payload_builder.sh"
+init_env "$SCRIPT_DIR" NPM_URL NPM_EMAIL NPM_PASSWORD ACCESS_LIST_ID
 
 # ---------------------------------------------------------------------------
 # Script-specific paths
 # ---------------------------------------------------------------------------
 BACKUP_DIR="$SCRIPT_DIR/access_list_backups"
 STATUS_LOG="$SCRIPT_DIR/pipeline_status.log"
-
-# ---------------------------------------------------------------------------
-# Source payload builder module (provides build_access_list_payload)
-# ---------------------------------------------------------------------------
-source "$SCRIPT_DIR/lib/payload_builder.sh"
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -102,6 +82,7 @@ main() {
 
   if ! jq empty "$BACKUP_FILE" >/dev/null 2>&1; then
     echo "Backup file is not valid JSON: $BACKUP_FILE" >&2
+    log_status "ERROR: Rollback backup file is not valid JSON: $BACKUP_FILE"
     exit 1
   fi
 
@@ -114,7 +95,7 @@ main() {
 
   # --- Save safety backup before restoring ---
   local SAFETY_BACKUP_FILE
-  SAFETY_BACKUP_FILE=$(write_backup "$CURRENT" "$BACKUP_DIR" "$ACCESS_LIST_ID" "_before_rollback")
+  SAFETY_BACKUP_FILE=$(write_backup "$CURRENT" "_before_rollback")
 
   # --- Build restore payload ---
   # ORDERING DECISION: Rollback preserves the backup's client order (no deny-first
@@ -126,16 +107,10 @@ main() {
   BACKUP_CONTENT=$(cat "$BACKUP_FILE")
 
   local PAYLOAD
-  PAYLOAD=$(build_access_list_payload "$BACKUP_CONTENT" "[]" true)
+  PAYLOAD=$(build_restore_payload "$BACKUP_CONTENT")
 
   # --- Apply rollback ---
-  api_request PUT "$NPM_URL/nginx/access-lists/$ACCESS_LIST_ID" "$PAYLOAD"
-  if [[ "$HTTP_CODE" -ne 200 ]]; then
-    echo "ERROR: Failed to restore access list (HTTP $HTTP_CODE)" >&2
-    echo "Response: $BODY" >&2
-    log_status "ERROR: Failed to restore access list (HTTP $HTTP_CODE)"
-    exit 1
-  fi
+  put_access_list "$PAYLOAD" "restore" || exit 1
 
   echo "$BODY" | jq .
 

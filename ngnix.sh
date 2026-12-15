@@ -3,27 +3,13 @@ set -Eeuo pipefail
 trap 'echo "ERROR: $(basename "$0") failed at line $LINENO" >&2' ERR
 
 # ---------------------------------------------------------------------------
-# Source shared NPM client module (provides PATH, load_env_file, api_request, etc.)
+# Source shared modules, load .env, validate required variables
 # ---------------------------------------------------------------------------
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/lib/npm_client.sh"
-
-# ---------------------------------------------------------------------------
-# Load environment variables from .env file
-# ---------------------------------------------------------------------------
-ENV_FILE="$SCRIPT_DIR/.env"
-if [[ ! -f "$ENV_FILE" ]]; then
-  echo "Error: .env file not found at $ENV_FILE" >&2
-  echo "Please copy .env.example to .env and fill in the values" >&2
-  exit 1
-fi
-
-load_env_file "$ENV_FILE"
-
-# ---------------------------------------------------------------------------
-# Validate required variables
-# ---------------------------------------------------------------------------
-validate_env NPM_URL NPM_EMAIL NPM_PASSWORD ACCESS_LIST_ID
+source "$SCRIPT_DIR/lib/env.sh"
+source "$SCRIPT_DIR/lib/payload_builder.sh"
+init_env "$SCRIPT_DIR" NPM_URL NPM_EMAIL NPM_PASSWORD ACCESS_LIST_ID
 
 # ---------------------------------------------------------------------------
 # Script-specific paths
@@ -31,11 +17,6 @@ validate_env NPM_URL NPM_EMAIL NPM_PASSWORD ACCESS_LIST_ID
 IP_FILE="$SCRIPT_DIR/client_ips.txt"
 BACKUP_DIR="$SCRIPT_DIR/access_list_backups"
 STATUS_LOG="$SCRIPT_DIR/pipeline_status.log"
-
-# ---------------------------------------------------------------------------
-# Source payload builder module (provides build_access_list_payload)
-# ---------------------------------------------------------------------------
-source "$SCRIPT_DIR/lib/payload_builder.sh"
 
 # ---------------------------------------------------------------------------
 # Main
@@ -57,7 +38,7 @@ main() {
   CURRENT=$(fetch_access_list)
 
   # --- Backup current state ---
-  BACKUP_FILE=$(write_backup "$CURRENT" "$BACKUP_DIR" "$ACCESS_LIST_ID")
+  BACKUP_FILE=$(write_backup "$CURRENT")
 
   # --- Extract currently denied IPs ---
   local CURRENT_DENY_IPS_JSON
@@ -139,13 +120,7 @@ main() {
   fi
 
   # --- Apply update ---
-  api_request PUT "$NPM_URL/nginx/access-lists/$ACCESS_LIST_ID" "$PAYLOAD"
-  if [[ "$HTTP_CODE" -ne 200 ]]; then
-    echo "ERROR: Failed to update access list (HTTP $HTTP_CODE)" >&2
-    echo "Response: $BODY" >&2
-    log_status "ERROR: Failed to update access list (HTTP $HTTP_CODE)"
-    exit 1
-  fi
+  put_access_list "$PAYLOAD" "update" || exit 1
 
   echo "$BODY" | jq .
 
