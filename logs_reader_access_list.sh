@@ -4,55 +4,15 @@ set -Eeuo pipefail
 trap 'echo "ERROR: $(basename "$0") failed at line $LINENO" >&2' ERR
 
 # ---------------------------------------------------------------------------
-# Load environment variables from .env file
+# Source shared config loader module (provides load_env_file, validate_env, load_config)
 # ---------------------------------------------------------------------------
-ENV_FILE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/.env"
-if [[ ! -f "$ENV_FILE" ]]; then
-  echo "Error: .env file not found at $ENV_FILE" >&2
-  echo "Please copy .env.example to .env and fill in the values" >&2
-  exit 1
-fi
-
-load_env_file() {
-  local env_file="$1"
-  local line key value
-
-  while IFS= read -r line || [[ -n "$line" ]]; do
-    line="${line%$'\r'}"
-
-    [[ -z "$line" || "$line" =~ ^[[:space:]]*# ]] && continue
-
-    if [[ ! "$line" =~ ^[[:space:]]*[A-Za-z_][A-Za-z0-9_]*[[:space:]]*= ]]; then
-      continue
-    fi
-
-    key="${line%%=*}"
-    value="${line#*=}"
-
-    key="${key#${key%%[![:space:]]*}}"
-    key="${key%${key##*[![:space:]]}}"
-    value="${value#${value%%[![:space:]]*}}"
-    value="${value%${value##*[![:space:]]}}"
-
-    if [[ "$value" =~ ^\".*\"$ || "$value" =~ ^\'.*\'$ ]]; then
-      value="${value:1:${#value}-2}"
-    fi
-
-    export "$key=$value"
-  done < "$env_file"
-}
-
-load_env_file "$ENV_FILE"
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$script_dir/lib/config_loader.sh"
 
 # ---------------------------------------------------------------------------
-# Validate required variables
+# Load environment variables from .env file and validate required variables
 # ---------------------------------------------------------------------------
-for var in DOCKER_CONTAINER_NAME DOCKER_CONTAINER_LOG FILTER_PATTERN LINES_TO_READ; do
-  if [[ -z "${!var:-}" ]]; then
-    echo "Error: Required environment variable $var is not set" >&2
-    exit 1
-  fi
-done
+load_config "$script_dir" DOCKER_CONTAINER_NAME DOCKER_CONTAINER_LOG FILTER_PATTERN LINES_TO_READ
 
 # ---------------------------------------------------------------------------
 # Dependency checks
@@ -70,7 +30,6 @@ check_dependencies() {
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
-script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 output_file="$script_dir/logs.txt"
 ip_file="$script_dir/client_ips.txt"
 
