@@ -144,6 +144,10 @@ class RollbackTest(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.directory = Path(self.temp.name)
         shutil.copy(ROLLBACK_SCRIPT, self.directory / "rollback_access_list.sh")
+        lib_dir = self.directory / "lib"
+        lib_dir.mkdir()
+        shutil.copy(ROLLBACK_SCRIPT.parent / "lib" / "npm_client.sh", lib_dir / "npm_client.sh")
+        shutil.copy(ROLLBACK_SCRIPT.parent / "lib" / "payload_builder.sh", lib_dir / "payload_builder.sh")
 
         self.backup_fixture = {
             "name": "block-up",
