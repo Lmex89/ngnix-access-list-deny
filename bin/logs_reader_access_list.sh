@@ -7,8 +7,9 @@ trap 'echo "ERROR: $(basename "$0") failed at line $LINENO" >&2' ERR
 # Load .env and validate required variables (shared loader; no PATH pinning)
 # ---------------------------------------------------------------------------
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-source "$SCRIPT_DIR/lib/env.sh"
-init_env "$SCRIPT_DIR" DOCKER_CONTAINER_NAME DOCKER_CONTAINER_LOG FILTER_PATTERN LINES_TO_READ
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+source "$REPO_ROOT/lib/env.sh"
+init_env "$REPO_ROOT" DOCKER_CONTAINER_NAME DOCKER_CONTAINER_LOG FILTER_PATTERN LINES_TO_READ
 
 # ---------------------------------------------------------------------------
 # Dependency checks
@@ -19,16 +20,18 @@ check_dependencies() {
     deps+=("docker")
   fi
   for cmd in "${deps[@]}"; do
-    command -v "$cmd" >/dev/null 2>&1 || { echo "Error: Missing required command: $cmd" >&2; exit 1; }
+    command -v "$cmd" >/dev/null 2>&1 || {
+      echo "Error: Missing required command: $cmd" >&2
+      exit 1
+    }
   done
 }
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
-script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-output_file="$script_dir/logs.txt"
-ip_file="$script_dir/client_ips.txt"
+output_file="$REPO_ROOT/logs.txt"
+ip_file="$REPO_ROOT/client_ips.txt"
 
 print_usage() {
   echo "Usage: $(basename "$0") [log_file]"
@@ -45,7 +48,7 @@ validate_ipv4() {
   # shellcheck disable=SC2206
   local octets=($ip)
   for octet in "${octets[@]}"; do
-    if (( octet > 255 )); then
+    if ((octet > 255)); then
       return 1
     fi
   done
@@ -68,7 +71,8 @@ main() {
   if [[ $# -gt 0 ]]; then
     input_file="$1"
   else
-    if ! docker exec "${DOCKER_CONTAINER_NAME}" bash -c "grep -hiE '${FILTER_PATTERN}' ${DOCKER_CONTAINER_LOG} 2>/dev/null" | tail -n "${LINES_TO_READ}" > "$output_file"; then
+    # shellcheck disable=SC2154
+    if ! docker exec "${DOCKER_CONTAINER_NAME}" bash -c "grep -hiE '${FILTER_PATTERN}' ${DOCKER_CONTAINER_LOG} 2>/dev/null" | tail -n "${LINES_TO_READ}" >"$output_file"; then
       echo "Failed to read logs from container: ${DOCKER_CONTAINER_NAME}" >&2
       exit 1
     fi
@@ -107,7 +111,7 @@ main() {
 
   for ip in "${extracted_ips[@]}"; do
     if ! grep -Fxq -- "$ip" "$ip_file"; then
-      echo "$ip" >> "$ip_file"
+      echo "$ip" >>"$ip_file"
     fi
   done
 

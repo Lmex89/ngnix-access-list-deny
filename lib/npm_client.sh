@@ -1,28 +1,23 @@
 #!/usr/bin/env bash
 # lib/npm_client.sh - Shared NPM client functions
-# Sourced by ngnix.sh and rollback_access_list.sh (before lib/env.sh).
+# Sourced by main.sh, ngnix.sh and rollback_access_list.sh.
+# Depends on lib/env.sh (log_status): the caller must source it too.
 #
 # Caller contract (globals read by this module):
 #   NPM_URL, NPM_EMAIL, NPM_PASSWORD, ACCESS_LIST_ID  - from .env
 #   BACKUP_DIR   - where write_backup writes
-#   STATUS_LOG   - optional; log_status is a no-op when unset
+#   STATUS_LOG   - optional; log_status (lib/env.sh) is a no-op when unset
 #   NPM_CONNECT_TIMEOUT / NPM_MAX_TIME - optional curl timeouts (default 10 / 30)
 # Globals set by this module: TOKEN, HTTP_CODE, BODY.
 #
 # Failure convention: functions print to stderr, write a status record and
 # `return 1`; callers run under `set -e` (or add `|| exit 1`).
 
+# Globals above are provided by the caller, not assigned here.
+# shellcheck disable=SC2154
+
 # Ensure essential commands are in PATH for crontab environments
 export PATH="/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
-
-# ---------------------------------------------------------------------------
-# Status logging (optional - only logs if STATUS_LOG is set)
-# ---------------------------------------------------------------------------
-log_status() {
-  local message="$1"
-  [[ -n "${STATUS_LOG:-}" ]] || return 0
-  printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$message" >> "$STATUS_LOG"
-}
 
 # ---------------------------------------------------------------------------
 # HTTP wrapper with timeouts
@@ -107,7 +102,7 @@ fetch_access_list() {
     return 1
   fi
 
-  if [[ -z "$BODY" || "$BODY" == "null" ]] || ! jq -e 'type == "object"' <<< "$BODY" >/dev/null 2>&1; then
+  if [[ -z "$BODY" || "$BODY" == "null" ]] || ! jq -e 'type == "object"' <<<"$BODY" >/dev/null 2>&1; then
     echo "ERROR: Invalid response from access list API" >&2
     log_status "ERROR: Invalid response from access list API"
     return 1
@@ -145,10 +140,11 @@ write_backup() {
   local suffix="${2:-}"
 
   mkdir -p "$BACKUP_DIR"
-  local backup_file="$BACKUP_DIR/access_list_${ACCESS_LIST_ID}${suffix}_$(date '+%Y%m%d_%H%M%S').json"
+  local backup_file
+  backup_file="$BACKUP_DIR/access_list_${ACCESS_LIST_ID}${suffix}_$(date '+%Y%m%d_%H%M%S').json"
   local tmp_file="$backup_file.tmp"
 
-  if ! printf '%s\n' "$json_content" | jq . > "$tmp_file"; then
+  if ! printf '%s\n' "$json_content" | jq . >"$tmp_file"; then
     rm -f "$tmp_file"
     echo "ERROR: Failed to write backup $backup_file" >&2
     log_status "ERROR: Failed to write backup $backup_file"
