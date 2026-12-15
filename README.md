@@ -157,6 +157,7 @@ bash rollback_access_list.sh ./access_list_backups/access_list_2_20260410_121530
 
 - **Auto-backup on update**: Every time `ngnix.sh` runs, it saves the full current access list to `access_list_backups/` with timestamp.
 - **Safety backup before restore**: When `rollback_access_list.sh` runs, it saves current state before restoring from backup.
+- **Default restore target**: With no argument, rollback restores the newest Apply backup. `*_before_rollback_*` safety snapshots are skipped; pass one explicitly to restore it. Rollback also dedupes rules and blanks passwords.
 - **Rule order on restore**: Rollback restores the backup's original order. Older backups may put allow rules before deny rules; check the order after restoring.
 - **Backup format**: Plain JSON, human-readable, includes all rules, items, and metadata.
 - **Never deleted**: Backups are kept indefinitely; manually clean up old ones or add retention to `.gitignore`.
@@ -182,7 +183,8 @@ Or every 30 minutes:
 - **IP list grows**: `client_ips.txt` is persistent and never auto-cleaned. Removing a false positive takes two manual steps: delete the line from `client_ips.txt` **and** delete the rule in the NPM UI. Rollback alone does not unblock — the next run re-adds any deny whose IP is still listed.
 - **Script names**: `main.sh` gracefully handles both `nignix.sh` and `ngnix.sh` naming for compatibility.
 - **Allow-all rule**: Scripts automatically preserve an `allow all` rule in the access list to prevent lockout.
-- **Status log**: `main.sh` writes timestamped events to `pipeline_status.log` for monitoring.
+- **Status log**: `main.sh`, `ngnix.sh` and `rollback_access_list.sh` write timestamped events (including curl/HTTP failures) to `pipeline_status.log` for monitoring.
+- **Timeouts**: NPM requests use a 10s connect / 30s total timeout; override with `NPM_CONNECT_TIMEOUT` / `NPM_MAX_TIME`.
 - **Dry-run**: Use `ngnix.sh --dry-run` to preview changes before applying them to your access list.
 - **Strict error handling**: All scripts fail on unset variables, pipeline errors (`set -Eeuo pipefail`), and catch API HTTP errors (4xx/5xx) explicitly.
 

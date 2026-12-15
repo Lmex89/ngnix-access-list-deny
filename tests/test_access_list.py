@@ -1,8 +1,10 @@
 import json
+import os
 import shutil
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -14,16 +16,68 @@ ROLLBACK_SCRIPT = REPO_ROOT / "rollback_access_list.sh"
 SCRAPE_SCRIPT = REPO_ROOT / "logs_reader_access_list.sh"
 
 
-class AccessListUpdateTest(unittest.TestCase):
+class FailurePathsMixin:
+    """Failure-path tests shared by Apply and Rollback (both use lib/npm_client.sh).
+
+    Subclasses provide: self.run_script(), self.directory, self.updates,
+    self.server, self.status_log_text().
+    """
+
+    def assert_fails_loudly(self, result):
+        self.assertNotEqual(result.returncode, 0, msg=result.stdout)
+        self.assertEqual(self.updates, [])
+
+    def test_auth_failure_fails_loudly(self):
+        self.auth_status = 401
+        result = self.run_script()
+        self.assert_fails_loudly(result)
+        self.assertIn("Authentication failed (HTTP 401)", result.stderr)
+        self.assertIn("Authentication failed (HTTP 401)", self.status_log_text())
+
+    def test_get_non_200_fails_loudly(self):
+        self.get_status = 500
+        result = self.run_script()
+        self.assert_fails_loudly(result)
+        self.assertIn("Failed to fetch access list (HTTP 500)", result.stderr)
+        self.assertIn("Failed to fetch access list (HTTP 500)", self.status_log_text())
+
+    def test_put_non_200_fails_loudly(self):
+        self.put_status = 500
+        result = self.run_script()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("(HTTP 500)", result.stderr)
+        self.assertIn("(HTTP 500)", self.status_log_text())
+
+    def test_get_timeout_fails_loudly_and_writes_no_backup(self):
+        # Server stalls past NPM_MAX_TIME: GET must fail, not reuse the auth response.
+        self.delay = 3
+        result = self.run_script(env_extra={"NPM_MAX_TIME": "1"})
+        self.assert_fails_loudly(result)
+        self.assertIn("curl request failed: GET", result.stderr)
+        self.assertIn("curl request failed: GET", self.status_log_text())
+        backups = list((self.directory / "access_list_backups").glob("*before_rollback*")) \
+            if (self.directory / "access_list_backups").exists() else []
+        self.assertEqual(backups, [])
+        for f in (self.directory / "access_list_backups").glob("*.json") \
+                if (self.directory / "access_list_backups").exists() else []:
+            self.assertNotIn("test-token", f.read_text())
+
+    def test_unreachable_server_fails_loudly(self):
+        self.server.shutdown()
+        self.server.server_close()
+        result = self.run_script(env_extra={"NPM_CONNECT_TIMEOUT": "1"})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("curl request failed", result.stderr)
+        self.assertIn("curl request failed", self.status_log_text())
+        self.addCleanup(lambda: None)
+
+
+class AccessListUpdateTest(FailurePathsMixin, unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.directory = Path(self.temp.name)
         shutil.copy(SCRIPT, self.directory / "ngnix.sh")
-        lib_dir = self.directory / "lib"
-        lib_dir.mkdir()
-        shutil.copy(SCRIPT.parent / "lib" / "npm_client.sh", lib_dir / "npm_client.sh")
-        shutil.copy(SCRIPT.parent / "lib" / "payload_builder.sh", lib_dir / "payload_builder.sh")
-        shutil.copy(SCRIPT.parent / "lib" / "config_loader.sh", lib_dir / "config_loader.sh")
+        shutil.copytree(SCRIPT.parent / "lib", self.directory / "lib")
         self.current = {
             "name": "block-up",
             "satisfy_any": True,
@@ -36,6 +90,10 @@ class AccessListUpdateTest(unittest.TestCase):
             ],
         }
         self.updates = []
+        self.auth_status = 200
+        self.get_status = 200
+        self.put_status = 200
+        self.delay = 0
         test = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -49,16 +107,35 @@ class AccessListUpdateTest(unittest.TestCase):
                 self.end_headers()
                 self.wfile.write(data)
 
+            def respond_status(self, status, data):
+                data = json.dumps(data).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(data)
+
             def do_POST(self):
                 self.rfile.read(int(self.headers["Content-Length"]))
+                if test.auth_status != 200:
+                    self.respond_status(test.auth_status, {"error": "nope"})
+                    return
                 self.respond({"token": "test-token"})
 
             def do_GET(self):
+                if test.get_status != 200:
+                    self.respond_status(test.get_status, {"error": "boom"})
+                    return
+                if test.delay:
+                    time.sleep(test.delay)
                 self.respond(test.current)
 
             def do_PUT(self):
-                test.updates.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
-                self.respond(test.updates[-1])
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                if test.put_status != 200:
+                    self.respond_status(test.put_status, {"error": "boom"})
+                    return
+                test.updates.append(body)
+                self.respond(body)
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
@@ -71,6 +148,18 @@ class AccessListUpdateTest(unittest.TestCase):
             f"NPM_URL=http://127.0.0.1:{self.server.server_port}/api\n"
             "NPM_EMAIL=test@example.invalid\nNPM_PASSWORD=test\nACCESS_LIST_ID=2\n"
         )
+
+    def run_script(self, env_extra=None):
+        (self.directory / "client_ips.txt").write_text("198.51.100.1\n")
+        return subprocess.run(
+            ["bash", str(self.directory / "ngnix.sh")],
+            capture_output=True, text=True, timeout=20,
+            env={**os.environ, **(env_extra or {})},
+        )
+
+    def status_log_text(self):
+        log = self.directory / "pipeline_status.log"
+        return log.read_text() if log.exists() else ""
 
     def run_update(self, ips, *args):
         (self.directory / "client_ips.txt").write_text(ips)
@@ -137,6 +226,27 @@ class AccessListUpdateTest(unittest.TestCase):
         denies = {r["address"] for r in self.updates[0]["clients"] if r["directive"] == "deny"}
         self.assertEqual(denies, {"203.0.113.7", "192.0.2.50", "198.51.100.1"})
 
+    def test_mixed_rules_are_ordered_deny_first_then_by_address(self):
+        # Pins the sort contract: denies first, each group ordered by address.
+        self.current["clients"] = [
+            {"directive": "allow", "address": "all"},
+            {"directive": "allow", "address": "10.0.0.0/8"},
+            {"directive": "deny", "address": "203.0.113.7"},
+            {"directive": "deny", "address": "192.0.2.50"},
+        ]
+        self.run_update("198.51.100.1\n")
+        self.assertEqual(self.updates[0]["clients"], [
+            {"directive": "deny", "address": "192.0.2.50"},
+            {"directive": "deny", "address": "198.51.100.1"},
+            {"directive": "deny", "address": "203.0.113.7"},
+            {"directive": "allow", "address": "10.0.0.0/8"},
+            {"directive": "allow", "address": "all"},
+        ])
+
+    def test_apply_logs_status_record(self):
+        self.run_update("198.51.100.1\n")
+        self.assertIn("Updated 1 IP(s)", self.status_log_text())
+
     def test_dry_run_does_not_update_access_list(self):
         self.run_update("198.51.100.1\n", "--dry-run")
         self.assertEqual(self.updates, [])
@@ -168,7 +278,7 @@ class AccessListUpdateTest(unittest.TestCase):
         self.assertEqual(self.updates[0], payload)
 
 
-class RollbackTest(unittest.TestCase):
+class RollbackTest(FailurePathsMixin, unittest.TestCase):
     """Harness for rollback_access_list.sh against a mock NPM."""
 
     def setUp(self):
@@ -178,8 +288,9 @@ class RollbackTest(unittest.TestCase):
         lib_dir = self.directory / "lib"
         lib_dir.mkdir()
         shutil.copy(ROLLBACK_SCRIPT.parent / "lib" / "npm_client.sh", lib_dir / "npm_client.sh")
+        shutil.copy(ROLLBACK_SCRIPT.parent / "lib" / "env.sh", lib_dir / "env.sh")
         shutil.copy(ROLLBACK_SCRIPT.parent / "lib" / "payload_builder.sh", lib_dir / "payload_builder.sh")
-        shutil.copy(ROLLBACK_SCRIPT.parent / "lib" / "config_loader.sh", lib_dir / "config_loader.sh")
+        shutil.copy(ROLLBACK_SCRIPT.parent / "lib" / "env.sh", lib_dir / "env.sh")
 
         self.backup_fixture = {
             "name": "block-up",
@@ -205,6 +316,10 @@ class RollbackTest(unittest.TestCase):
         }
 
         self.updates = []
+        self.auth_status = 200
+        self.get_status = 200
+        self.put_status = 200
+        self.delay = 0
         test = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -218,16 +333,35 @@ class RollbackTest(unittest.TestCase):
                 self.end_headers()
                 self.wfile.write(data)
 
+            def respond_status(self, status, data):
+                data = json.dumps(data).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(data)
+
             def do_POST(self):
                 self.rfile.read(int(self.headers["Content-Length"]))
+                if test.auth_status != 200:
+                    self.respond_status(test.auth_status, {"error": "nope"})
+                    return
                 self.respond({"token": "test-token"})
 
             def do_GET(self):
+                if test.get_status != 200:
+                    self.respond_status(test.get_status, {"error": "boom"})
+                    return
+                if test.delay:
+                    time.sleep(test.delay)
                 self.respond(test.current)
 
             def do_PUT(self):
-                test.updates.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
-                self.respond(test.updates[-1])
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                if test.put_status != 200:
+                    self.respond_status(test.put_status, {"error": "boom"})
+                    return
+                test.updates.append(body)
+                self.respond(body)
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
@@ -247,6 +381,17 @@ class RollbackTest(unittest.TestCase):
         backup_dir.mkdir()
         backup_file = backup_dir / "access_list_2_20260101_120000.json"
         backup_file.write_text(json.dumps(self.backup_fixture, indent=2))
+
+    def run_script(self, env_extra=None):
+        return subprocess.run(
+            ["bash", str(self.directory / "rollback_access_list.sh")],
+            capture_output=True, text=True, timeout=20,
+            env={**os.environ, **(env_extra or {})},
+        )
+
+    def status_log_text(self):
+        log = self.directory / "pipeline_status.log"
+        return log.read_text() if log.exists() else ""
 
     def run_rollback(self, *args):
         return subprocess.run(
@@ -322,6 +467,33 @@ class RollbackTest(unittest.TestCase):
         directives = [c["directive"] for c in update["clients"]]
         self.assertEqual(directives, ["allow", "deny", "allow"])
 
+    def test_rollback_writes_safety_backup_and_status_record(self):
+        result = self.run_rollback()
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        safety = list((self.directory / "access_list_backups").glob("access_list_2_before_rollback_*.json"))
+        self.assertEqual(len(safety), 1)
+        self.assertEqual(json.loads(safety[0].read_text()), self.current)
+        self.assertIn("Restored access list 2", self.status_log_text())
+
+    def test_default_selection_ignores_before_rollback_snapshots(self):
+        # A safety snapshot sorts after digit timestamps; it must not be picked by default.
+        backup_dir = self.directory / "access_list_backups"
+        snapshot = dict(self.backup_fixture, clients=[{"directive": "deny", "address": "172.16.0.9"}])
+        (backup_dir / "access_list_2_before_rollback_20260102_000000.json").write_text(json.dumps(snapshot))
+        result = self.run_rollback()
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        addresses = {c["address"] for c in self.updates[0]["clients"]}
+        self.assertIn("10.0.0.1", addresses)
+        self.assertNotIn("172.16.0.9", addresses)
+
+    def test_invalid_backup_json_is_logged_and_fails(self):
+        bad = self.directory / "access_list_backups" / "access_list_2_20260102_000000.json"
+        bad.write_text("{not json")
+        result = self.run_rollback()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.updates, [])
+        self.assertIn("not valid JSON", self.status_log_text())
+
 
 class ScrapeTest(unittest.TestCase):
     """Harness for logs_reader_access_list.sh with fixture log files, no Docker."""
@@ -330,9 +502,8 @@ class ScrapeTest(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.directory = Path(self.temp.name)
         shutil.copy(SCRAPE_SCRIPT, self.directory / "logs_reader_access_list.sh")
-        lib_dir = self.directory / "lib"
-        lib_dir.mkdir()
-        shutil.copy(SCRAPE_SCRIPT.parent / "lib" / "config_loader.sh", lib_dir / "config_loader.sh")
+        (self.directory / "lib").mkdir()
+        shutil.copy(SCRAPE_SCRIPT.parent / "lib" / "env.sh", self.directory / "lib" / "env.sh")
         self.addCleanup(self.temp.cleanup)
 
         (self.directory / ".env").write_text(
@@ -402,26 +573,26 @@ class ScrapeTest(unittest.TestCase):
 
 
 class ConfigLoaderTest(unittest.TestCase):
-    """Tests for lib/config_loader.sh edge cases."""
+    """Tests for lib/env.sh edge cases."""
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.directory = Path(self.temp.name)
         lib_dir = self.directory / "lib"
         lib_dir.mkdir()
-        shutil.copy(REPO_ROOT / "lib" / "config_loader.sh", lib_dir / "config_loader.sh")
+        shutil.copy(REPO_ROOT / "lib" / "env.sh", lib_dir / "env.sh")
         self.addCleanup(self.temp.cleanup)
 
     def run_loader(self, env_text, required, body=""):
-        """Write .env (if given), source config_loader.sh, load_config, then run body."""
+        """Write .env (if given), source env.sh, init_env, then run body."""
         if env_text is not None:
             (self.directory / ".env").write_bytes(env_text.encode())
         script_path = self.directory / "test_loader.sh"
         script_path.write_text(
             "#!/usr/bin/env bash\n"
             "set -Eeuo pipefail\n"
-            f'source "{self.directory}/lib/config_loader.sh"\n'
-            f'load_config "{self.directory}" {required}\n'
+            f'source "{self.directory}/lib/env.sh"\n'
+            f'init_env "{self.directory}" {required}\n'
             f"{body}\n"
         )
         script_path.chmod(0o755)
@@ -504,9 +675,9 @@ class ScriptConfigFailureTest(unittest.TestCase):
     """Each real script rejects a bad .env loudly, before doing any work."""
 
     SCRIPTS = [
-        (SCRIPT, ["lib/config_loader.sh", "lib/npm_client.sh", "lib/payload_builder.sh"]),
-        (ROLLBACK_SCRIPT, ["lib/config_loader.sh", "lib/npm_client.sh", "lib/payload_builder.sh"]),
-        (SCRAPE_SCRIPT, ["lib/config_loader.sh"]),
+        (SCRIPT, ["lib/env.sh", "lib/npm_client.sh", "lib/payload_builder.sh"]),
+        (ROLLBACK_SCRIPT, ["lib/env.sh", "lib/npm_client.sh", "lib/payload_builder.sh"]),
+        (SCRAPE_SCRIPT, ["lib/env.sh"]),
     ]
 
     def run_script(self, script, libs, env_text):

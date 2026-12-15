@@ -4,15 +4,11 @@ set -Eeuo pipefail
 trap 'echo "ERROR: $(basename "$0") failed at line $LINENO" >&2' ERR
 
 # ---------------------------------------------------------------------------
-# Source shared config loader module (provides load_env_file, validate_env, load_config)
+# Load .env and validate required variables (shared loader; no PATH pinning)
 # ---------------------------------------------------------------------------
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-source "$SCRIPT_DIR/lib/config_loader.sh"
-
-# ---------------------------------------------------------------------------
-# Load environment variables from .env file and validate required variables
-# ---------------------------------------------------------------------------
-load_config "$SCRIPT_DIR" DOCKER_CONTAINER_NAME DOCKER_CONTAINER_LOG FILTER_PATTERN LINES_TO_READ
+source "$SCRIPT_DIR/lib/env.sh"
+init_env "$SCRIPT_DIR" DOCKER_CONTAINER_NAME DOCKER_CONTAINER_LOG FILTER_PATTERN LINES_TO_READ
 
 # ---------------------------------------------------------------------------
 # Dependency checks
@@ -30,8 +26,9 @@ check_dependencies() {
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
-output_file="$SCRIPT_DIR/logs.txt"
-ip_file="$SCRIPT_DIR/client_ips.txt"
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+output_file="$script_dir/logs.txt"
+ip_file="$script_dir/client_ips.txt"
 
 print_usage() {
   echo "Usage: $(basename "$0") [log_file]"
