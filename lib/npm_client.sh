@@ -6,12 +6,6 @@
 export PATH="/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
 
 # ---------------------------------------------------------------------------
-# Source config loader module (provides load_env_file, validate_env, load_config)
-# ---------------------------------------------------------------------------
-# shellcheck source=config_loader.sh
-source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/config_loader.sh"
-
-# ---------------------------------------------------------------------------
 # Status logging (optional - only logs if STATUS_LOG is set)
 # ---------------------------------------------------------------------------
 log_status() {

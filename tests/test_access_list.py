@@ -412,10 +412,18 @@ class ConfigLoaderTest(unittest.TestCase):
         shutil.copy(REPO_ROOT / "lib" / "config_loader.sh", lib_dir / "config_loader.sh")
         self.addCleanup(self.temp.cleanup)
 
-    def run_loader_script(self, script_content):
-        """Write a test script that sources config_loader.sh and run it."""
+    def run_loader(self, env_text, required, body=""):
+        """Write .env (if given), source config_loader.sh, load_config, then run body."""
+        if env_text is not None:
+            (self.directory / ".env").write_bytes(env_text.encode())
         script_path = self.directory / "test_loader.sh"
-        script_path.write_text(script_content)
+        script_path.write_text(
+            "#!/usr/bin/env bash\n"
+            "set -Eeuo pipefail\n"
+            f'source "{self.directory}/lib/config_loader.sh"\n'
+            f'load_config "{self.directory}" {required}\n'
+            f"{body}\n"
+        )
         script_path.chmod(0o755)
         return subprocess.run(
             ["bash", str(script_path)],
@@ -423,128 +431,118 @@ class ConfigLoaderTest(unittest.TestCase):
         )
 
     def test_missing_env_file_fails_loudly(self):
-        result = self.run_loader_script(
-            f'#!/usr/bin/env bash\n'
-            f'set -Eeuo pipefail\n'
-            f'source "{self.directory}/lib/config_loader.sh"\n'
-            f'load_config "{self.directory}" SOME_VAR\n'
-        )
+        result = self.run_loader(None, "SOME_VAR")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(".env file not found", result.stderr)
 
     def test_unset_required_var_fails_loudly(self):
-        (self.directory / ".env").write_text("SOME_VAR=hello\n")
-        result = self.run_loader_script(
-            f'#!/usr/bin/env bash\n'
-            f'set -Eeuo pipefail\n'
-            f'source "{self.directory}/lib/config_loader.sh"\n'
-            f'load_config "{self.directory}" SOME_VAR MISSING_VAR\n'
-        )
+        result = self.run_loader("SOME_VAR=hello\n", "SOME_VAR MISSING_VAR")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("MISSING_VAR", result.stderr)
         self.assertIn("not set", result.stderr)
 
     def test_malformed_env_lines_are_rejected(self):
-        (self.directory / ".env").write_text(
-            "GOOD_VAR=hello\n"
-            "this line has no equals sign\n"
-            "ANOTHER_GOOD=world\n"
-        )
-        result = self.run_loader_script(
-            f'#!/usr/bin/env bash\n'
-            f'set -Eeuo pipefail\n'
-            f'source "{self.directory}/lib/config_loader.sh"\n'
-            f'load_config "{self.directory}" GOOD_VAR ANOTHER_GOOD\n'
+        result = self.run_loader(
+            "GOOD_VAR=hello\nthis line has no equals sign\nANOTHER_GOOD=world\n",
+            "GOOD_VAR ANOTHER_GOOD",
         )
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Malformed line", result.stderr)
 
+    def test_export_prefix_is_rejected(self):
+        result = self.run_loader("export GOOD_VAR=hello\n", "GOOD_VAR")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Malformed line", result.stderr)
+
     def test_blank_lines_and_comments_are_skipped(self):
-        (self.directory / ".env").write_text(
-            "GOOD_VAR=hello\n"
-            "   \n"
-            "# comment line\n"
-            "ANOTHER_GOOD=world\n"
-        )
-        result = self.run_loader_script(
-            f'#!/usr/bin/env bash\n'
-            f'set -Eeuo pipefail\n'
-            f'source "{self.directory}/lib/config_loader.sh"\n'
-            f'load_config "{self.directory}" GOOD_VAR ANOTHER_GOOD\n'
-            f'echo "GOOD_VAR=$GOOD_VAR"\n'
-            f'echo "ANOTHER_GOOD=$ANOTHER_GOOD"\n'
+        result = self.run_loader(
+            "GOOD_VAR=hello\n   \n# comment line\nANOTHER_GOOD=world\n",
+            "GOOD_VAR ANOTHER_GOOD",
+            'echo "GOOD_VAR=$GOOD_VAR"\necho "ANOTHER_GOOD=$ANOTHER_GOOD"',
         )
         self.assertEqual(result.returncode, 0, msg=result.stderr)
         self.assertIn("GOOD_VAR=hello", result.stdout)
         self.assertIn("ANOTHER_GOOD=world", result.stdout)
 
     def test_crlf_line_endings_handled(self):
-        (self.directory / ".env").write_text("CRLF_VAR=value\r\nANOTHER=test\r\n")
-        result = self.run_loader_script(
-            f'#!/usr/bin/env bash\n'
-            f'set -Eeuo pipefail\n'
-            f'source "{self.directory}/lib/config_loader.sh"\n'
-            f'load_config "{self.directory}" CRLF_VAR ANOTHER\n'
-            f'echo "CRLF_VAR=[$CRLF_VAR]"\n'
+        result = self.run_loader(
+            "CRLF_VAR=value\r\nANOTHER=test\r\n", "CRLF_VAR ANOTHER",
+            'echo "CRLF_VAR=[$CRLF_VAR]"',
         )
         self.assertEqual(result.returncode, 0, msg=result.stderr)
-        # Value should not have trailing \r
         self.assertIn("CRLF_VAR=[value]", result.stdout)
 
     def test_quote_stripping_double_quotes(self):
-        (self.directory / ".env").write_text('QUOTED_VAR="hello world"\n')
-        result = self.run_loader_script(
-            f'#!/usr/bin/env bash\n'
-            f'set -Eeuo pipefail\n'
-            f'source "{self.directory}/lib/config_loader.sh"\n'
-            f'load_config "{self.directory}" QUOTED_VAR\n'
-            f'echo "QUOTED_VAR=[$QUOTED_VAR]"\n'
-        )
+        result = self.run_loader('QUOTED_VAR="hello world"\n', "QUOTED_VAR",
+                                 'echo "QUOTED_VAR=[$QUOTED_VAR]"')
         self.assertEqual(result.returncode, 0, msg=result.stderr)
         self.assertIn("QUOTED_VAR=[hello world]", result.stdout)
 
     def test_quote_stripping_single_quotes(self):
-        (self.directory / ".env").write_text("QUOTED_VAR='hello world'\n")
-        result = self.run_loader_script(
-            f'#!/usr/bin/env bash\n'
-            f'set -Eeuo pipefail\n'
-            f'source "{self.directory}/lib/config_loader.sh"\n'
-            f'load_config "{self.directory}" QUOTED_VAR\n'
-            f'echo "QUOTED_VAR=[$QUOTED_VAR]"\n'
-        )
+        result = self.run_loader("QUOTED_VAR='hello world'\n", "QUOTED_VAR",
+                                 'echo "QUOTED_VAR=[$QUOTED_VAR]"')
         self.assertEqual(result.returncode, 0, msg=result.stderr)
         self.assertIn("QUOTED_VAR=[hello world]", result.stdout)
 
     def test_whitespace_trimming(self):
-        (self.directory / ".env").write_text("  SPACED_VAR  =  spaced value  \n")
-        result = self.run_loader_script(
-            f'#!/usr/bin/env bash\n'
-            f'set -Eeuo pipefail\n'
-            f'source "{self.directory}/lib/config_loader.sh"\n'
-            f'load_config "{self.directory}" SPACED_VAR\n'
-            f'echo "SPACED_VAR=[$SPACED_VAR]"\n'
-        )
+        result = self.run_loader("  SPACED_VAR  =  spaced value  \n", "SPACED_VAR",
+                                 'echo "SPACED_VAR=[$SPACED_VAR]"')
         self.assertEqual(result.returncode, 0, msg=result.stderr)
         self.assertIn("SPACED_VAR=[spaced value]", result.stdout)
 
     def test_no_shell_expansion(self):
-        # Values with $VAR or $(cmd) should be literal, not expanded
-        (self.directory / ".env").write_text(
-            "LITERAL_VAR=$HOME/path\n"
-            "CMD_VAR=$(whoami)\n"
-        )
-        result = self.run_loader_script(
-            f'#!/usr/bin/env bash\n'
-            f'set -Eeuo pipefail\n'
-            f'source "{self.directory}/lib/config_loader.sh"\n'
-            f'load_config "{self.directory}" LITERAL_VAR CMD_VAR\n'
-            f'echo "LITERAL_VAR=[$LITERAL_VAR]"\n'
-            f'echo "CMD_VAR=[$CMD_VAR]"\n'
+        result = self.run_loader(
+            "LITERAL_VAR=$HOME/path\nCMD_VAR=$(whoami)\n", "LITERAL_VAR CMD_VAR",
+            'echo "LITERAL_VAR=[$LITERAL_VAR]"\necho "CMD_VAR=[$CMD_VAR]"',
         )
         self.assertEqual(result.returncode, 0, msg=result.stderr)
-        # Values should be literal, not expanded
         self.assertIn("LITERAL_VAR=[$HOME/path]", result.stdout)
         self.assertIn("CMD_VAR=[$(whoami)]", result.stdout)
+
+
+class ScriptConfigFailureTest(unittest.TestCase):
+    """Each real script rejects a bad .env loudly, before doing any work."""
+
+    SCRIPTS = [
+        (SCRIPT, ["lib/config_loader.sh", "lib/npm_client.sh", "lib/payload_builder.sh"]),
+        (ROLLBACK_SCRIPT, ["lib/config_loader.sh", "lib/npm_client.sh", "lib/payload_builder.sh"]),
+        (SCRAPE_SCRIPT, ["lib/config_loader.sh"]),
+    ]
+
+    def run_script(self, script, libs, env_text):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            shutil.copy(script, directory / script.name)
+            (directory / "lib").mkdir()
+            for lib in libs:
+                shutil.copy(REPO_ROOT / lib, directory / lib)
+            if env_text is not None:
+                (directory / ".env").write_text(env_text)
+            return subprocess.run(
+                ["bash", str(directory / script.name)],
+                capture_output=True, text=True, timeout=10,
+            )
+
+    def test_missing_env_file_fails_in_every_script(self):
+        for script, libs in self.SCRIPTS:
+            with self.subTest(script=script.name):
+                result = self.run_script(script, libs, None)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(".env file not found", result.stderr)
+
+    def test_malformed_env_fails_in_every_script(self):
+        for script, libs in self.SCRIPTS:
+            with self.subTest(script=script.name):
+                result = self.run_script(script, libs, "not a valid line\n")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Malformed line", result.stderr)
+
+    def test_unset_required_var_fails_in_every_script(self):
+        for script, libs in self.SCRIPTS:
+            with self.subTest(script=script.name):
+                result = self.run_script(script, libs, "UNRELATED=1\n")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("is not set", result.stderr)
 
 
 if __name__ == "__main__":

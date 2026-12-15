@@ -14,7 +14,7 @@
 - [ ] Add rollback tests for `rollback_access_list.sh`.
 
 ## Code Structure
-- [ ] Centralize `.env` loading so all scripts use the same loader.
+- [x] Centralize `.env` loading so all scripts use the same loader (`lib/config_loader.sh`).
 - [ ] Refactor longer scripts to use a `main` function and small helpers.
 - [ ] Reduce duplicated logic across scripts (logging, error handling, env validation).
 

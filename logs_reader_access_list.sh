@@ -6,13 +6,13 @@ trap 'echo "ERROR: $(basename "$0") failed at line $LINENO" >&2' ERR
 # ---------------------------------------------------------------------------
 # Source shared config loader module (provides load_env_file, validate_env, load_config)
 # ---------------------------------------------------------------------------
-script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-source "$script_dir/lib/config_loader.sh"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$SCRIPT_DIR/lib/config_loader.sh"
 
 # ---------------------------------------------------------------------------
 # Load environment variables from .env file and validate required variables
 # ---------------------------------------------------------------------------
-load_config "$script_dir" DOCKER_CONTAINER_NAME DOCKER_CONTAINER_LOG FILTER_PATTERN LINES_TO_READ
+load_config "$SCRIPT_DIR" DOCKER_CONTAINER_NAME DOCKER_CONTAINER_LOG FILTER_PATTERN LINES_TO_READ
 
 # ---------------------------------------------------------------------------
 # Dependency checks
@@ -30,8 +30,8 @@ check_dependencies() {
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
-output_file="$script_dir/logs.txt"
-ip_file="$script_dir/client_ips.txt"
+output_file="$SCRIPT_DIR/logs.txt"
+ip_file="$SCRIPT_DIR/client_ips.txt"
 
 print_usage() {
   echo "Usage: $(basename "$0") [log_file]"

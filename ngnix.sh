@@ -3,9 +3,10 @@ set -Eeuo pipefail
 trap 'echo "ERROR: $(basename "$0") failed at line $LINENO" >&2' ERR
 
 # ---------------------------------------------------------------------------
-# Source shared NPM client module (provides PATH, load_env_file, api_request, etc.)
+# Source shared config loader (load_config) and NPM client (PATH, api_request, etc.)
 # ---------------------------------------------------------------------------
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$SCRIPT_DIR/lib/config_loader.sh"
 source "$SCRIPT_DIR/lib/npm_client.sh"
 
 # ---------------------------------------------------------------------------

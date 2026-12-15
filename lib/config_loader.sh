@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # lib/config_loader.sh - Shared configuration loader module
-# Sourced by all three pipeline scripts (directly or via npm_client.sh)
+# Sourced directly by all three pipeline scripts
 #
 # Provides:
 #   load_env_file <file>    - Parse .env with no shell expansion
@@ -18,7 +18,7 @@ load_env_file() {
     line="${line%$'\r'}"
 
     # Skip blank lines (empty or whitespace-only) and comments
-    [[ -z "$line" || "$line" =~ ^[[:space:]]*$ || "$line" =~ ^[[:space:]]*# ]] && continue
+    [[ "$line" =~ ^[[:space:]]*(#|$) ]] && continue
 
     # Reject malformed lines (non-blank, non-comment, but no valid KEY=VALUE pattern)
     if [[ ! "$line" =~ ^[[:space:]]*[A-Za-z_][A-Za-z0-9_]*[[:space:]]*= ]]; then
@@ -46,8 +46,8 @@ load_env_file() {
 # Environment validation
 # ---------------------------------------------------------------------------
 validate_env() {
-  local required_vars=("$@")
-  for var in "${required_vars[@]}"; do
+  local var
+  for var in "$@"; do
     if [[ -z "${!var:-}" ]]; then
       echo "Error: Required environment variable $var is not set" >&2
       exit 1
@@ -59,11 +59,12 @@ validate_env() {
 # Convenience: load config with uniform error handling
 # ---------------------------------------------------------------------------
 # Usage: load_config <script_dir> <required_var>...
-# Checks .env exists, loads it, validates required vars
+# Checks .env exists, loads it, validates required vars.
+# Exits 1 (not return) on any failure: callers run under set -e, and a bad
+# config must abort the script. Because of exit, the caller's ERR trap does not fire.
 load_config() {
   local script_dir="$1"
   shift
-  local required_vars=("$@")
 
   local env_file="$script_dir/.env"
   if [[ ! -f "$env_file" ]]; then
@@ -73,5 +74,5 @@ load_config() {
   fi
 
   load_env_file "$env_file"
-  validate_env "${required_vars[@]}"
+  validate_env "$@"
 }
