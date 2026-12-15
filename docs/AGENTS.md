@@ -80,7 +80,10 @@ temp copy of the repo if you must not pollute it.
 - Shared modules in `lib/`: `env.sh` (`.env` loading, validation, used by all three scripts;
   no PATH pinning), `npm_client.sh` (PATH pin, curl timeouts 10s/30s overridable via
   `NPM_CONNECT_TIMEOUT` / `NPM_MAX_TIME`, auth, GET/PUT, backup, `pipeline_status.log`
-  records for Apply **and** Rollback, including curl failures), `payload_builder.sh`.
+  records for Apply **and** Rollback, including curl failures), `payload_builder.sh`,
+  `ipv4_validator.sh` (`validate_ipv4`, shared by Scrape and Apply; `filter_valid_ips` is the
+  Apply trust boundary: malformed Blocklist lines — CRLF remnants, whitespace, garbage — are
+  rejected with a stderr warning and a status-log entry, never applied and never deleted).
   `api_request` resets `HTTP_CODE`/`BODY` every call and logs curl failures; callers must
   propagate failure (`|| return 1` / `|| exit 1`), never rely on `set -e` inside `$(…)`.
 - Each script resolves its own `SCRIPT_DIR`, then uses `SCRIPT_DIR/..` to reach the repo root

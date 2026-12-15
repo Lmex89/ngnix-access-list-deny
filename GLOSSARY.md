@@ -18,6 +18,10 @@ _Avoid_: bad IP, attacker
 The authoritative, append-only set of **Client IPs** that must be denied. Every member becomes a **Deny Rule** at the next **Apply**; leaving the set is a manual act (**Unblock**).
 _Avoid_: banlist, blacklist, IP list
 
+**Malformed Line**:
+A **Blocklist** line that is not a well-formed IPv4 address (CRLF remnant, whitespace, garbage from a manual edit). **Apply** rejects it at the trust boundary and reports it; it is never applied and never deleted from the **Blocklist**.
+_Avoid_: bad line, invalid IP
+
 **Access List**:
 The named proxy policy that combines address rules (allow/deny) with basic-auth users. The live state this system mutates.
 _Avoid_: ACL, firewall

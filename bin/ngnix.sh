@@ -11,6 +11,7 @@ source "$REPO_ROOT/lib/env.sh"
 source "$REPO_ROOT/lib/backup_naming.sh"
 source "$REPO_ROOT/lib/npm_client.sh"
 source "$REPO_ROOT/lib/payload_builder.sh"
+source "$REPO_ROOT/lib/ipv4_validator.sh"
 init_env "$REPO_ROOT" NPM_URL NPM_EMAIL NPM_PASSWORD ACCESS_LIST_ID
 
 # ---------------------------------------------------------------------------
@@ -62,7 +63,7 @@ main() {
     exit 1
   fi
 
-  # --- Read client_ips.txt ---
+  # --- Read client_ips.txt and validate each line at the trust boundary ---
   if [[ ! -f "$IP_FILE" ]]; then
     echo "ERROR: IP file not found at $IP_FILE" >&2
     log_status "ERROR: IP file not found at $IP_FILE"
@@ -78,12 +79,36 @@ main() {
   # shellcheck disable=SC2064
   trap "rm -f '$DENY_RULES_FILE'" EXIT
 
+  # Validate each Blocklist line at the trust boundary; malformed lines are
+  # rejected loudly and never deleted from the Blocklist (ADR-0001).
+  local VALID_IPS_FILE
+  VALID_IPS_FILE=$(mktemp) || {
+    echo "ERROR: Failed to create temporary file" >&2
+    log_status "ERROR: Failed to create temporary file"
+    exit 1
+  }
+  # shellcheck disable=SC2064
+  trap "rm -f '$DENY_RULES_FILE' '$VALID_IPS_FILE'" EXIT
+  filter_valid_ips "$IP_FILE" "$VALID_IPS_FILE" || {
+    echo "ERROR: Failed to read IP file at $IP_FILE" >&2
+    log_status "ERROR: Failed to read IP file at $IP_FILE"
+    exit 1
+  }
+  if [[ ${#MALFORMED_LINES[@]} -gt 0 ]]; then
+    local malformed
+    log_status "WARNING: ${#MALFORMED_LINES[@]} malformed line(s) rejected in $IP_FILE"
+    for malformed in "${MALFORMED_LINES[@]}"; do
+      log_status "WARNING: Rejected malformed line: '${malformed//$'\r'/\\r}'"
+    done
+  fi
+
+  # Build deny rules from validated IPs, excluding already-existing denies
   jq -Rsc --argjson existing "$CURRENT_DENY_IPS_JSON" '
     split("\n")
     | map(select(length > 0))
     | map(select(. as $ip | ($existing | index($ip) | not)))
     | map({directive:"deny", address:.})
-  ' "$IP_FILE" >"$DENY_RULES_FILE" 2>&1 || {
+  ' "$VALID_IPS_FILE" >"$DENY_RULES_FILE" 2>&1 || {
     local jq_error
     jq_error=$(cat "$DENY_RULES_FILE")
     echo "ERROR: Failed to process deny rules from $IP_FILE" >&2
