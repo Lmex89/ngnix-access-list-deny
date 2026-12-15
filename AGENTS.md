@@ -69,12 +69,12 @@ temp copy of the repo if you must not pollute it.
   exists, parses it with a hand-rolled `load_env_file` loop — **not** `source`, so no shell
   expansion in `.env` values — and validates the listed vars. Adding a new required variable
   means adding it to that script's `load_config` call only.
+  - Reader requires: `DOCKER_CONTAINER_NAME`, `DOCKER_CONTAINER_LOG`, `FILTER_PATTERN`, `LINES_TO_READ`
+  - `ngnix.sh` / rollback require: `NPM_URL`, `NPM_EMAIL`, `NPM_PASSWORD`, `ACCESS_LIST_ID`
 - `.env` parsing is strict: every non-blank, non-comment line must be `KEY=VALUE`. Anything else
   (stray text, an `export KEY=…` prefix) aborts the script with `Malformed line`. Check for such
   lines before deploying: they used to be skipped silently and now break the cron run.
   Loader failures `exit 1`, so the caller's ERR trap does not fire.
-  - Reader requires: `DOCKER_CONTAINER_NAME`, `DOCKER_CONTAINER_LOG`, `FILTER_PATTERN`, `LINES_TO_READ`
-  - `ngnix.sh` / rollback require: `NPM_URL`, `NPM_EMAIL`, `NPM_PASSWORD`, `ACCESS_LIST_ID`
 
 ## Do not read or glob these
 
