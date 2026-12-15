@@ -17,10 +17,13 @@ load_env_file() {
   while IFS= read -r line || [[ -n "$line" ]]; do
     line="${line%$'\r'}"
 
-    [[ -z "$line" || "$line" =~ ^[[:space:]]*# ]] && continue
+    # Skip blank lines (empty or whitespace-only) and comments
+    [[ -z "$line" || "$line" =~ ^[[:space:]]*$ || "$line" =~ ^[[:space:]]*# ]] && continue
 
+    # Reject malformed lines (non-blank, non-comment, but no valid KEY=VALUE pattern)
     if [[ ! "$line" =~ ^[[:space:]]*[A-Za-z_][A-Za-z0-9_]*[[:space:]]*= ]]; then
-      continue
+      echo "Error: Malformed line in $env_file: $line" >&2
+      exit 1
     fi
 
     key="${line%%=*}"

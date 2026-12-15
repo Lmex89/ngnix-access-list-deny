@@ -180,7 +180,6 @@ class RollbackTest(unittest.TestCase):
         shutil.copy(ROLLBACK_SCRIPT.parent / "lib" / "npm_client.sh", lib_dir / "npm_client.sh")
         shutil.copy(ROLLBACK_SCRIPT.parent / "lib" / "payload_builder.sh", lib_dir / "payload_builder.sh")
         shutil.copy(ROLLBACK_SCRIPT.parent / "lib" / "config_loader.sh", lib_dir / "config_loader.sh")
-        shutil.copy(ROLLBACK_SCRIPT.parent / "lib" / "config_loader.sh", lib_dir / "config_loader.sh")
 
         self.backup_fixture = {
             "name": "block-up",
@@ -445,13 +444,27 @@ class ConfigLoaderTest(unittest.TestCase):
         self.assertIn("MISSING_VAR", result.stderr)
         self.assertIn("not set", result.stderr)
 
-    def test_malformed_env_lines_are_skipped(self):
+    def test_malformed_env_lines_are_rejected(self):
         (self.directory / ".env").write_text(
             "GOOD_VAR=hello\n"
             "this line has no equals sign\n"
             "ANOTHER_GOOD=world\n"
+        )
+        result = self.run_loader_script(
+            f'#!/usr/bin/env bash\n'
+            f'set -Eeuo pipefail\n'
+            f'source "{self.directory}/lib/config_loader.sh"\n'
+            f'load_config "{self.directory}" GOOD_VAR ANOTHER_GOOD\n'
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Malformed line", result.stderr)
+
+    def test_blank_lines_and_comments_are_skipped(self):
+        (self.directory / ".env").write_text(
+            "GOOD_VAR=hello\n"
             "   \n"
             "# comment line\n"
+            "ANOTHER_GOOD=world\n"
         )
         result = self.run_loader_script(
             f'#!/usr/bin/env bash\n'
