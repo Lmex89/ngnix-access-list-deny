@@ -7,8 +7,9 @@ trap 'echo "ERROR: $(basename "$0") failed at line $LINENO" >&2' ERR
 # ---------------------------------------------------------------------------
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-source "$REPO_ROOT/lib/npm_client.sh"
 source "$REPO_ROOT/lib/env.sh"
+source "$REPO_ROOT/lib/backup_naming.sh"
+source "$REPO_ROOT/lib/npm_client.sh"
 source "$REPO_ROOT/lib/payload_builder.sh"
 init_env "$REPO_ROOT" NPM_URL NPM_EMAIL NPM_PASSWORD ACCESS_LIST_ID
 
