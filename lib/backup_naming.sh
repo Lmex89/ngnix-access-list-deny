@@ -15,6 +15,9 @@
 # Every piece of the scheme (stem, safety tag, timestamp format) is defined
 # once below; the writer and the selector both derive from these helpers.
 
+# BACKUP_DIR is provided by the caller, not assigned here.
+# shellcheck disable=SC2154
+
 # ---------------------------------------------------------------------------
 # Scheme building blocks (private)
 # ---------------------------------------------------------------------------
