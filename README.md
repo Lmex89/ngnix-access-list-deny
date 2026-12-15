@@ -170,7 +170,7 @@ Or every 30 minutes:
 ## Important notes
 
 - **Git safety**: `.env` is in `.gitignore` — never commit credentials. Use `.env.example` for documentation.
-- **IP list grows**: `client_ips.txt` is persistent and never auto-cleaned. Manually review and remove false positives.
+- **IP list grows**: `client_ips.txt` is persistent and never auto-cleaned. Removing a false positive takes two manual steps: delete the line from `client_ips.txt` **and** delete the rule in the NPM UI. Rollback alone does not unblock — the next run re-adds any deny whose IP is still listed.
 - **Script names**: `main.sh` gracefully handles both `nignix.sh` and `ngnix.sh` naming for compatibility.
 - **Allow-all rule**: Scripts automatically preserve an `allow all` rule in the access list to prevent lockout.
 - **Status log**: `main.sh` writes timestamped events to `pipeline_status.log` for monitoring.
@@ -200,5 +200,7 @@ Or every 30 minutes:
 
 ## See also
 
+- [GLOSSARY.md](GLOSSARY.md) — canonical domain vocabulary (Blocklist, Apply, Unblock, Rollback, …)
+- [docs/adr/0001-append-only-deny-state.md](docs/adr/0001-append-only-deny-state.md) — why denies are append-only and revocation is manual
 - [SECURITY.md](SECURITY.md) — credentials management and best practices
 - Nginx Proxy Manager docs: https://nginxproxymanager.com
