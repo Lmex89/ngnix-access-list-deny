@@ -41,13 +41,15 @@ safety_backup_name() {
 # Prints the full path of the newest file and returns 0.
 # Returns 1 with a diagnostic on stderr when no Apply backup exists.
 select_newest_apply_backup() {
-  local best_file="" best_ts=0
-  local f basename ts numeric_ts
+  local best_file best_ts
+  best_file=""
+  best_ts=0
+  local f fname ts numeric_ts
 
   while IFS= read -r f; do
-    basename="${f##*/}"
-    # Match trailing _YYYYMMDD_HHMMSS.json
-    if [[ "$basename" =~ _([0-9]{8})_([0-9]{6})\.json$ ]]; then
+    fname="${f##*/}"
+    # Match access_list_ID_YYYYMMDD_HHMMSS.json (apply backups only)
+    if [[ "$fname" =~ ^access_list_${ACCESS_LIST_ID}_([0-9]{8})_([0-9]{6})\.json$ ]]; then
       numeric_ts="${BASH_REMATCH[1]}${BASH_REMATCH[2]}"
       if (( numeric_ts > best_ts )); then
         best_ts=$numeric_ts

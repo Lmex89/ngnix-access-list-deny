@@ -142,13 +142,16 @@ write_backup() {
   local suffix="${2:-}"
 
   mkdir -p "$BACKUP_DIR"
+  # Suffix is a closed set: empty (apply backup) or "_before_rollback" (safety).
+  # Unknown suffixes are treated as apply backups.
   local backup_name
   if [[ "$suffix" == "_before_rollback" ]]; then
     backup_name=$(safety_backup_name)
   else
     backup_name=$(apply_backup_name)
   fi
-  local backup_file="$BACKUP_DIR/$backup_name"
+  local backup_file
+  backup_file="$BACKUP_DIR/$backup_name"
   local tmp_file="$backup_file.tmp"
 
   if ! printf '%s\n' "$json_content" | jq . >"$tmp_file"; then

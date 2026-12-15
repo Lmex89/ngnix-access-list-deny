@@ -295,7 +295,6 @@ class RollbackTest(FailurePathsMixin, unittest.TestCase):
         shutil.copy(REPO_ROOT / "lib" / "env.sh", lib_dir / "env.sh")
         shutil.copy(REPO_ROOT / "lib" / "payload_builder.sh", lib_dir / "payload_builder.sh")
         shutil.copy(REPO_ROOT / "lib" / "backup_naming.sh", lib_dir / "backup_naming.sh")
-        shutil.copy(REPO_ROOT / "lib" / "env.sh", lib_dir / "env.sh")
 
         self.backup_fixture = {
             "name": "block-up",
@@ -517,6 +516,15 @@ class RollbackTest(FailurePathsMixin, unittest.TestCase):
         # Add only a safety backup
         safety = dict(self.backup_fixture, clients=[{"directive": "deny", "address": "172.16.0.9"}])
         (backup_dir / "access_list_2_before_rollback_20260102_000000.json").write_text(json.dumps(safety))
+        result = self.run_rollback()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("No backup files found", result.stderr)
+
+    def test_empty_backup_directory_gives_clear_error(self):
+        # When the backup directory exists but is empty, rollback must fail with a clear error.
+        backup_dir = self.directory / "access_list_backups"
+        for f in backup_dir.iterdir():
+            f.unlink()
         result = self.run_rollback()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("No backup files found", result.stderr)
