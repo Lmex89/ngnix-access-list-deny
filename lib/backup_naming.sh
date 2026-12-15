@@ -1,0 +1,142 @@
+#!/usr/bin/env bash
+# lib/backup_naming.sh — Single authority for backup naming and selection.
+# Sourced by ngnix.sh and rollback_access_list.sh.
+# Depends on nothing; lib/npm_client.sh (write_backup) depends on this module,
+# so callers must source it before using write_backup.
+#
+# Naming scheme (BACKUP_DIR / ACCESS_LIST_ID are caller-provided globals):
+#   Apply backup:   access_list_${ACCESS_LIST_ID}_YYYYMMDD_HHMMSS.json
+#   Safety backup:  access_list_${ACCESS_LIST_ID}_before_rollback_YYYYMMDD_HHMMSS.json
+#
+# Caller contract (globals read by this module):
+#   ACCESS_LIST_ID  — from .env
+#   BACKUP_DIR      — directory where backups are stored
+#
+# Every piece of the scheme (stem, safety tag, timestamp format) is defined
+# once below; the writer and the selector both derive from these helpers.
+
+# BACKUP_DIR is provided by the caller, not assigned here.
+# shellcheck disable=SC2154
+
+# ---------------------------------------------------------------------------
+# Scheme building blocks (private)
+# ---------------------------------------------------------------------------
+
+# Common filename stem: access_list_<id>
+_backup_stem() {
+  printf 'access_list_%s' "${ACCESS_LIST_ID:?ACCESS_LIST_ID is not set}"
+}
+
+# Tag that marks a safety backup.
+_backup_safety_tag() {
+  printf 'before_rollback'
+}
+
+# Current timestamp in the scheme's format.
+_backup_timestamp() {
+  date '+%Y%m%d_%H%M%S'
+}
+
+# ---------------------------------------------------------------------------
+# Naming functions — return a filename (not a full path)
+# ---------------------------------------------------------------------------
+
+# Filename for an Apply backup stamped with the current time.
+apply_backup_name() {
+  local stem stamp
+  stem=$(_backup_stem) || return 1
+  stamp=$(_backup_timestamp)
+  printf '%s_%s.json' "$stem" "$stamp"
+}
+
+# Filename for a before_rollback safety backup stamped with the current time.
+safety_backup_name() {
+  local stem tag stamp
+  stem=$(_backup_stem) || return 1
+  tag=$(_backup_safety_tag)
+  stamp=$(_backup_timestamp)
+  printf '%s_%s_%s.json' "$stem" "$tag" "$stamp"
+}
+
+# ---------------------------------------------------------------------------
+# Selection
+# ---------------------------------------------------------------------------
+
+# Pick the newest Apply backup by parsing the real YYYYMMDD_HHMMSS timestamp
+# from each filename and comparing as integers.  Safety backups never match
+# the Apply pattern, so they are excluded.  Names are unique per timestamp,
+# so there are no ties.
+#
+# Files that look like backups for this access list but fit neither naming
+# pattern are reported on stderr and ignored.
+#
+# Prints the full path of the newest file and returns 0.
+# Returns 1 with a diagnostic on stderr when no Apply backup exists.
+select_newest_apply_backup() {
+  local stem tag
+  stem=$(_backup_stem) || return 1
+  tag=$(_backup_safety_tag)
+
+  local best_file="" best_ts=0
+  local path name numeric_ts
+
+  while IFS= read -r path; do
+    name="${path##*/}"
+    # Quoted parts of a =~ pattern match literally, so an ID with regex
+    # metacharacters cannot change the match.
+    if [[ "$name" =~ ^"$stem"_([0-9]{8})_([0-9]{6})\.json$ ]]; then
+      numeric_ts="${BASH_REMATCH[1]}${BASH_REMATCH[2]}"
+      # 10# forces base 10 so a leading zero is never read as octal.
+      if ((10#$numeric_ts > best_ts)); then
+        best_ts=$((10#$numeric_ts))
+        best_file="$path"
+      fi
+    elif [[ "$name" =~ ^"$stem"_"$tag"_[0-9]{8}_[0-9]{6}\.json$ ]]; then
+      : # safety backup: never selected by default
+    elif [[ "$name" == "$stem"_* ]]; then
+      echo "Warning: ignoring backup with unrecognised name: $name" >&2
+    fi
+  done < <(find "$BACKUP_DIR" -maxdepth 1 -type f -name '*.json' | sort)
+
+  if [[ -z "$best_file" ]]; then
+    echo "No backup files found for access list $ACCESS_LIST_ID in $BACKUP_DIR" >&2
+    return 1
+  fi
+
+  printf '%s\n' "$best_file"
+}
+
+# ---------------------------------------------------------------------------
+# Resolve a user-supplied backup argument to a full path.
+#
+# Resolution order:
+#   1. Explicit absolute/relative path that exists as a file → use it.
+#   2. Bare filename found inside BACKUP_DIR              → use it.
+#   3. No argument                                        → newest Apply backup.
+# ---------------------------------------------------------------------------
+resolve_backup_file() {
+  local requested_file="${1:-}"
+
+  if [[ ! -d "$BACKUP_DIR" ]]; then
+    echo "Backup directory not found: $BACKUP_DIR" >&2
+    return 1
+  fi
+
+  if [[ -z "$requested_file" ]]; then
+    select_newest_apply_backup
+    return
+  fi
+
+  if [[ -f "$requested_file" ]]; then
+    printf '%s\n' "$requested_file"
+    return 0
+  fi
+
+  if [[ -f "$BACKUP_DIR/$requested_file" ]]; then
+    printf '%s\n' "$BACKUP_DIR/$requested_file"
+    return 0
+  fi
+
+  echo "Backup file not found: $requested_file" >&2
+  return 1
+}

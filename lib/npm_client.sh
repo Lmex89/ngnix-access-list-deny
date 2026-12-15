@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # lib/npm_client.sh - Shared NPM client functions
 # Sourced by main.sh, ngnix.sh and rollback_access_list.sh.
-# Depends on lib/env.sh (log_status): the caller must source it too.
+# Depends on lib/env.sh (log_status) and lib/backup_naming.sh (apply_backup_name,
+# safety_backup_name, used by write_backup): the caller must source both too.
 #
 # Caller contract (globals read by this module):
 #   NPM_URL, NPM_EMAIL, NPM_PASSWORD, ACCESS_LIST_ID  - from .env
@@ -133,15 +134,29 @@ put_access_list() {
 # Write backup (to $BACKUP_DIR for $ACCESS_LIST_ID)
 # ---------------------------------------------------------------------------
 # Usage: write_backup <json_content> [suffix]
+# Suffix "_before_rollback" produces a safety backup; empty suffix an Apply
+# backup.  Filenames come from lib/backup_naming.sh (the naming authority).
 # Returns: backup file path via stdout. Written to a temp file first so a
 # failed jq never leaves a truncated backup behind.
 write_backup() {
   local json_content="$1"
   local suffix="${2:-}"
 
+  # Suffix is a closed set: empty (apply backup) or "_before_rollback" (safety).
+  local backup_name
+  case "$suffix" in
+    "") backup_name=$(apply_backup_name) || return 1 ;;
+    _before_rollback) backup_name=$(safety_backup_name) || return 1 ;;
+    *)
+      echo "ERROR: write_backup: unknown backup suffix '$suffix'" >&2
+      log_status "ERROR: write_backup: unknown backup suffix '$suffix'"
+      return 1
+      ;;
+  esac
+
   mkdir -p "$BACKUP_DIR"
   local backup_file
-  backup_file="$BACKUP_DIR/access_list_${ACCESS_LIST_ID}${suffix}_$(date '+%Y%m%d_%H%M%S').json"
+  backup_file="$BACKUP_DIR/$backup_name"
   local tmp_file="$backup_file.tmp"
 
   if ! printf '%s\n' "$json_content" | jq . >"$tmp_file"; then
