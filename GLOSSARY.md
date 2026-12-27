@@ -57,7 +57,7 @@ One **Scrape** followed by one **Apply**; aborts if either step fails.
 _Avoid_: job, run
 
 **Dry Run**:
-A preview of an **Apply**: reports which **Deny Rules** would be added without changing the **Access List**. Not side-effect-free — it still reads live state and takes a **Backup**.
+A preview of an **Apply**: reports whether the **Access List** would change and which **Deny Rules** would be added, without changing the **Access List**. Not side-effect-free — it still reads live state and takes a **Backup**.
 _Avoid_: test mode, simulation
 
 **Backup**:

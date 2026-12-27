@@ -13,6 +13,7 @@ pipeline_status.log
 client_ips.txt
 access_list_backups/
 access_list_*.json
+.apply_pending_*
 
 # Codegraph
 .codegraph/

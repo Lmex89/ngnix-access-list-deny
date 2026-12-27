@@ -99,7 +99,7 @@ aborts with a clear error.
 bash bin/main.sh
 ```
 
-Extracts IPs from logs, applies deny rules, logs status to `pipeline_status.log`, and creates backup.
+Extracts IPs from logs, applies deny rules, logs status to `pipeline_status.log`, and creates a backup when the access list is going to change.
 
 ### Step by step
 
@@ -115,7 +115,7 @@ Preview planned deny rules without applying them (dry-run):
 bash bin/ngnix.sh --dry-run
 ```
 
-`--dry-run` prints the exact PUT payload as JSON to stdout (banners stay on stderr).
+`--dry-run` prints the exact PUT payload as JSON to stdout (banners stay on stderr, including `Access list would change: true|false`).
 
 Apply deny rules without running the reader (uses existing `client_ips.txt`):
 
@@ -155,7 +155,8 @@ bash bin/rollback_access_list.sh ./access_list_backups/access_list_2_20260410_12
 
 ## Backups & safety
 
-- **Auto-backup on update**: Every time `bin/ngnix.sh` runs, it saves the full current access list to `access_list_backups/` with timestamp.
+- **Auto-backup on update**: When `bin/ngnix.sh` is going to write (and on every `--dry-run`), it saves the full current access list to `access_list_backups/` with timestamp. A run with no changes writes nothing.
+- **Unfinished update**: `.apply_pending_<ACCESS_LIST_ID>` at the repo root means an update was sent but not confirmed, so deny rules may not be enforced yet. The next Apply re-sends it, and the file clears itself once that succeeds.
 - **Safety backup before restore**: When `bin/rollback_access_list.sh` runs, it saves current state before restoring from backup.
 - **Default restore target**: With no argument, rollback restores the newest Apply backup. `*_before_rollback_*` safety snapshots are skipped; pass one explicitly to restore it. Rollback also dedupes rules and blanks passwords.
 - **Rule order on restore**: Rollback restores the backup's original order. Older backups may put allow rules before deny rules; check the order after restoring.
