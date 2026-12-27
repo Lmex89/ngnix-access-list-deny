@@ -63,9 +63,9 @@ build_restore_payload() {
 # Usage: payload_differs_from_live '<current_json>' '<payload_json>'
 # Echoes "true" or "false"; fails on invalid JSON input.
 payload_differs_from_live() {
-  jq -n \
-    --argjson current "$1" \
-    --argjson payload "$2" '
+  # stdin, not --argjson: one argument is capped at 128 KiB by the kernel.
+  printf '%s\n%s\n' "$1" "$2" | jq -n '
+    input as $current | input as $payload |
     (($current.clients // []) | map({directive, address}))
       != ($payload.clients | map({directive, address}))
   '

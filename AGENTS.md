@@ -55,9 +55,12 @@ Docker variables and does not touch `logs.txt`; it **does** append new IPs to th
   Extracts `[Client <ipv4>]`, validates octets, appends only new IPs. Zero matches is
   success (`grep` exit 1); only `grep` exit >1 is a failure. `FILTER_PATTERN` is embedded
   in single quotes inside `bash -c`, so it cannot contain a single quote.
-- Apply: auth `POST /tokens` → `GET access-lists/{id}?expand=clients,items` → JSON backup →
-  validate `client_ips.txt` via `filter_valid_ips` → diff against existing denies →
-  `PUT`. Payload rebuilds `items` with blanked passwords, preserves/readds `allow all`,
+- Apply: auth `POST /tokens` → `GET access-lists/{id}?expand=clients,items` → validate
+  `client_ips.txt` via `filter_valid_ips` → build payload → compare with live → stop if equal
+  and no pending marker → JSON backup → `PUT`. The marker `.apply_pending_<id>` exists from
+  just before the `PUT` until it succeeds, forcing a re-send (NPM saves rules before reloading
+  nginx). Normal runs no longer print the full JSON (Dry Run still does). Payload rebuilds
+  `items` with blanked passwords, preserves/readds `allow all`,
   dedupes clients by `directive|address`, and orders denies before allows. Read
   `lib/payload_builder.sh` before changing this; dropping these behaviors can lock users out
   or wipe basic-auth users.
