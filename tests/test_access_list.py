@@ -907,6 +907,76 @@ class ScrapeTest(unittest.TestCase):
         # 203.0.113.5 should appear exactly once (no duplicate)
         self.assertEqual(ips.count("203.0.113.5"), 1)
 
+    # --- Issue #48: Scrape read/write failures exit non-zero ---
+
+    def test_invalid_lines_to_read_fails(self):
+        for bad_value in ("abc", "0", "-5", "10abc"):
+            with self.subTest(lines_to_read=bad_value):
+                (self.directory / ".env").write_text(
+                    "DOCKER_CONTAINER_NAME=fake\n"
+                    "DOCKER_CONTAINER_LOG=/var/log/fake.log\n"
+                    "FILTER_PATTERN=denied\n"
+                    f"LINES_TO_READ={bad_value}\n"
+                )
+                result = self.run_scrape_with_fake_docker(
+                    self.RUNNING,
+                    "echo '[Client 10.0.0.1] denied'; exit 0",
+                )
+                self.assertNotEqual(result.returncode, 0, msg=f"LINES_TO_READ={bad_value}")
+                self.assertIn("LINES_TO_READ", result.stderr)
+
+    def test_invalid_lines_to_read_fails_even_with_zero_matches(self):
+        (self.directory / ".env").write_text(
+            "DOCKER_CONTAINER_NAME=fake\n"
+            "DOCKER_CONTAINER_LOG=/var/log/fake.log\n"
+            "FILTER_PATTERN=denied\n"
+            "LINES_TO_READ=notanumber\n"
+        )
+        result = self.run_scrape_with_fake_docker(self.RUNNING, "exit 1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("LINES_TO_READ", result.stderr)
+
+    def test_output_file_is_directory_fails_without_claiming_no_ips(self):
+        (self.directory / "logs.txt").mkdir()
+        result = self.run_scrape_with_fake_docker(
+            self.RUNNING,
+            "echo '[Client 10.0.0.1] denied'; exit 0",
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Failed to write", result.stderr)
+        self.assertNotIn("No valid client IPs found", result.stderr)
+
+    def test_output_file_write_failure_fails_without_rescanning_stale_logs(self):
+        if os.geteuid() == 0:
+            self.skipTest("chmod 0444 does not block writes as root")
+        stale = self.directory / "logs.txt"
+        stale.write_text("[Client 192.0.2.99] stale\n")
+        stale.chmod(0o444)
+        self.addCleanup(lambda: stale.chmod(0o644) if stale.exists() else None)
+        result = self.run_scrape_with_fake_docker(
+            self.RUNNING,
+            "echo '[Client 10.0.0.1] denied'; exit 0",
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Failed to write", result.stderr)
+        ip_file = self.directory / "client_ips.txt"
+        ips = ip_file.read_text() if ip_file.exists() else ""
+        self.assertNotIn("192.0.2.99", ips)
+
+    def test_output_file_write_failure_on_zero_matches_fails_without_rescanning_stale_logs(self):
+        if os.geteuid() == 0:
+            self.skipTest("chmod 0444 does not block writes as root")
+        stale = self.directory / "logs.txt"
+        stale.write_text("[Client 192.0.2.99] stale\n")
+        stale.chmod(0o444)
+        self.addCleanup(lambda: stale.chmod(0o644) if stale.exists() else None)
+        result = self.run_scrape_with_fake_docker(self.RUNNING, "exit 1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Failed to write", result.stderr)
+        ip_file = self.directory / "client_ips.txt"
+        ips = ip_file.read_text() if ip_file.exists() else ""
+        self.assertNotIn("192.0.2.99", ips)
+
 
 class ConfigLoaderTest(unittest.TestCase):
     """Tests for lib/env.sh edge cases."""

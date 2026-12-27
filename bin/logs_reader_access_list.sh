@@ -64,9 +64,15 @@ fetch_from_docker() {
   fi
 
   if [[ -n "$grep_output" ]]; then
-    printf '%s\n' "$grep_output" | tail -n "${LINES_TO_READ}" >"$OUTPUT_FILE"
+    if ! printf '%s\n' "$grep_output" | tail -n "${LINES_TO_READ}" >"$OUTPUT_FILE"; then
+      echo "Error: Failed to write logs to $OUTPUT_FILE" >&2
+      return 1
+    fi
   else
-    : >"$OUTPUT_FILE"
+    if ! : >"$OUTPUT_FILE"; then
+      echo "Error: Failed to write logs to $OUTPUT_FILE" >&2
+      return 1
+    fi
   fi
   echo "$OUTPUT_FILE"
 }
@@ -100,6 +106,10 @@ main() {
     fetch_adapter=fetch_from_file
   else
     init_env "$REPO_ROOT" DOCKER_CONTAINER_NAME DOCKER_CONTAINER_LOG FILTER_PATTERN LINES_TO_READ
+    if ! [[ "$LINES_TO_READ" =~ ^[0-9]+$ ]] || ((10#$LINES_TO_READ <= 0)); then
+      echo "Error: LINES_TO_READ must be a positive integer, got '$LINES_TO_READ'" >&2
+      exit 1
+    fi
     fetch_adapter=fetch_from_docker
   fi
 
