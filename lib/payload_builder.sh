@@ -9,6 +9,56 @@
 #   4. Deny-first ordering (Apply only — Rollback preserves order)
 # Add-only: existing rules are carried over, never revoked.
 
+# Emit the shared jq helper defining the required shape of an NPM Access List.
+# Kept inside a function so sourcing this module executes no code (CODING_STANDARDS.md).
+# Used by both validate_access_list and build_access_list_payload so Apply and
+# Rollback share a single definition of a valid Access List.
+_access_list_shape_jq() {
+  cat <<'EOF'
+def assert_access_list:
+  if type != "object" then
+    error("not a valid Access List: expected object")
+  elif (.name | type) != "string" or (.name | length) == 0 then
+    error("not a valid Access List: missing or invalid name")
+  elif (.satisfy_any | type) != "boolean" then
+    error("not a valid Access List: missing or invalid satisfy_any")
+  elif (.pass_auth | type) != "boolean" then
+    error("not a valid Access List: missing or invalid pass_auth")
+  elif (.items | type) != "array"
+    or any(.items[];
+      type != "object"
+      or (.username | type) != "string"
+      or (.username | length) == 0) then
+    error("not a valid Access List: missing or invalid items")
+  elif (.clients | type) != "array"
+    or any(.clients[];
+      type != "object"
+      or (.directive != "allow" and .directive != "deny")
+      or (.address | type) != "string"
+      or (.address | length) == 0) then
+    error("not a valid Access List: missing or invalid clients")
+  else .
+  end;
+EOF
+}
+
+# Validate that a JSON document (from file path or stdin) is exactly one Access
+# List with the expected shape. Streams over stdin/file to avoid ARG_MAX.
+# Usage: validate_access_list [file_path]
+validate_access_list() {
+  local shape_jq filter
+  shape_jq=$(_access_list_shape_jq)
+  filter="${shape_jq}"'
+    if length != 1 then error("expected exactly one Access List document") else .[0] end
+    | assert_access_list
+  '
+  if [[ $# -ge 1 ]]; then
+    jq -se "$filter" "$1" >/dev/null
+  else
+    jq -se "$filter" >/dev/null
+  fi
+}
+
 # Build the PUT payload from the current Access List state plus new Deny Rules.
 # Usage: build_access_list_payload '<current_json>' '<new_denies_json>' [preserve_order]
 #   preserve_order: "true" skips deny-first sort but still dedupes (Rollback)
@@ -16,22 +66,24 @@
 build_access_list_payload() {
   local current="$1" new_denies="$2"
   local preserve_order="${3:-false}"
+  local shape_jq
+  shape_jq=$(_access_list_shape_jq)
   # Stream JSON over stdin, not --argjson: Linux caps one argument at 128 KiB.
   printf '%s\n%s\n' "$current" "$new_denies" | jq -s \
-    --argjson preserve_order "$preserve_order" '
+    --argjson preserve_order "$preserve_order" "${shape_jq}"'
   # A Backup holding several documents must not be read as extra Deny Rules.
   if length != 2 then error("expected exactly one Access List document") else . end |
-  .[0] as $c | .[1] as $d |
+  (.[0] | assert_access_list) as $c | .[1] as $d |
   {
     name: $c.name,
     satisfy_any: $c.satisfy_any,
     pass_auth: $c.pass_auth,
-    items: (($c.items // []) | map({
+    items: ($c.items | map({
       username: .username,
       password: ""
     })),
     clients: (
-      (($c.clients // []) | map({directive: .directive, address: .address}))
+      ($c.clients | map({directive: .directive, address: .address}))
       + $d
       | reduce .[] as $item ({seen: {}, rules: []};
           ($item.directive + "|" + $item.address) as $key

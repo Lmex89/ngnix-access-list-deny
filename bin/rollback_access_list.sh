@@ -45,12 +45,28 @@ main() {
     exit 1
   fi
 
+  local validation_error error_msg
+  if ! validation_error=$(validate_access_list "$BACKUP_FILE" 2>&1); then
+    error_msg="ERROR: Failed to build restore payload from $BACKUP_FILE: ${validation_error:-not a valid Access List}"
+    echo "$error_msg" >&2
+    log_status "$error_msg"
+    exit 1
+  fi
+
   # --- Authenticate ---
   authenticate
 
   # --- Fetch current access list (for safety backup) ---
   local CURRENT
   CURRENT=$(fetch_access_list)
+
+  # --- Validate live access list shape before taking a safety backup or writing ---
+  if ! validation_error=$(printf '%s\n' "$CURRENT" | validate_access_list 2>&1); then
+    error_msg="ERROR: Invalid access list response from API: ${validation_error:-not a valid Access List}"
+    echo "$error_msg" >&2
+    log_status "$error_msg"
+    exit 1
+  fi
 
   # --- Save safety backup before restoring ---
   local SAFETY_BACKUP_FILE
