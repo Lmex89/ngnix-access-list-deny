@@ -167,7 +167,7 @@ main() {
   if $dry_run; then
     local dry_run_suffix
     dry_run_suffix=$(dry_run_backup_suffix) || exit 1
-    backup_file=$(write_backup "$CURRENT" "$dry_run_suffix") || exit 1
+    backup_file=$(write_backup "$BACKUP_DIR" "$ACCESS_LIST_ID" "$CURRENT" "$dry_run_suffix") || exit 1
     echo "=== DRY RUN — no changes will be applied ===" >&2
     echo "Access list would change: $plan_differs" >&2
     if [[ -e "$pending_marker" ]]; then
@@ -185,25 +185,10 @@ main() {
     exit 0
   fi
 
-  # --- Backup current state before any PUT ---
-  backup_file=$(write_backup "$CURRENT") || exit 1
-
-  # --- Apply update ---
-  # NPM saves rules before reloading nginx, so a failed PUT can look applied on
-  # the next GET; the marker forces a re-send until one PUT succeeds.
-  if [[ -e "$pending_marker" ]]; then
-    log_status "INFO: Retrying unfinished update of access list $ACCESS_LIST_ID"
-  fi
-  : >"$pending_marker" || {
-    echo "ERROR: Failed to create marker $pending_marker" >&2
-    log_status "ERROR: Failed to create marker $pending_marker"
-    exit 1
-  }
-  put_access_list "$PAYLOAD" "update" || exit 1
-  rm -f "$pending_marker" || {
-    echo "WARNING: Failed to remove marker $pending_marker" >&2
-    log_status "WARNING: Failed to remove marker $pending_marker"
-  }
+  # --- Snapshot current state, then apply update ---
+  snapshot_and_write_access_list \
+    "$BACKUP_DIR" "$ACCESS_LIST_ID" "$CURRENT" "" "$PAYLOAD" "update" \
+    backup_file "$pending_marker" || exit 1
 
   if [[ "$NEW_DENY_COUNT" -eq 0 ]]; then
     log_status "INFO: No IPs were updated in access list $ACCESS_LIST_ID"

@@ -71,9 +71,11 @@ Docker variables and does not touch `logs.txt`; it **does** append new IPs to th
   sort). No dry-run.
 - Shared modules in `lib/`: `env.sh` (strict `.env` loader/validation, `log_status`; no
   PATH pinning), `npm_client.sh` (PATH pin for cron, curl timeouts `NPM_CONNECT_TIMEOUT`/
-  `NPM_MAX_TIME` default 10s/30s, auth/GET/PUT/backup; depends on `env.sh` and
-  `backup_naming.sh`, so callers must source all three), `backup_naming.sh` (single backup
-  naming/selection authority), `payload_builder.sh`, `ipv4_validator.sh`.
+  `NPM_MAX_TIME` default 10s/30s, HTTP-only auth/GET/PUT; depends on `env.sh`),
+  `backup_naming.sh` (single backup naming, writing, selection, and shared
+  `snapshot_and_write_access_list` step; explicit `backup_dir`/`access_list_id` inputs;
+  depends on `env.sh`, and `snapshot_and_write_access_list` calls `put_access_list` from
+  `npm_client.sh`), `payload_builder.sh`, `ipv4_validator.sh`.
 - `api_request` resets `HTTP_CODE`/`BODY` each call and logs curl failures; callers must
   propagate failures (`|| return 1` / `|| exit 1`), never rely on `set -e` inside `$(…)`.
 - Scripts resolve `SCRIPT_DIR`/`REPO_ROOT` themselves, so cwd does not matter. Each loads
