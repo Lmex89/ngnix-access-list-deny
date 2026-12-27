@@ -310,6 +310,14 @@ class AccessListUpdateTest(FailurePathsMixin, unittest.TestCase):
         )
         self.assertIn("No changes", self.status_log_text())
 
+    def test_normal_apply_does_not_print_full_json(self):
+        # Issue #40: normal runs stay short for the cron log; the full JSON
+        # preview belongs to Dry Run only.
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertNotIn('"clients"', result.stdout)
+        self.assertIn("Updated 1 IP(s)", result.stdout)
+
     def test_dry_run_does_not_update_access_list(self):
         self.run_update("198.51.100.1\n", "--dry-run")
         self.assertEqual(self.updates, [])

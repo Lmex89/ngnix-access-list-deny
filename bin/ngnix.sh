@@ -165,8 +165,6 @@ main() {
 
   put_access_list "$PAYLOAD" "update" || exit 1
 
-  echo "$BODY" | jq .
-
   if [[ "$NEW_DENY_COUNT" -eq 0 ]]; then
     log_status "INFO: No IPs were updated in access list $ACCESS_LIST_ID"
     echo "No IPs were updated in access list $ACCESS_LIST_ID"
