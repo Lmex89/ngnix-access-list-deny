@@ -45,12 +45,17 @@ main() {
     exit 1
   fi
 
+  require_valid_access_list "Failed to build restore payload from $BACKUP_FILE" "$BACKUP_FILE" || exit 1
+
   # --- Authenticate ---
   authenticate
 
   # --- Fetch current access list (for safety backup) ---
   local CURRENT
   CURRENT=$(fetch_access_list)
+
+  # --- Validate live access list shape before taking a safety backup or writing ---
+  require_valid_access_list "Invalid access list response from API" <<<"$CURRENT" || exit 1
 
   # --- Save safety backup before restoring ---
   local SAFETY_BACKUP_FILE
@@ -66,7 +71,7 @@ main() {
   BACKUP_CONTENT=$(cat "$BACKUP_FILE")
 
   local PAYLOAD
-  PAYLOAD=$(build_restore_payload "$BACKUP_CONTENT") || {
+  PAYLOAD=$(build_restore_payload "$BACKUP_CONTENT" true) || {
     echo "ERROR: Failed to build restore payload from $BACKUP_FILE" >&2
     log_status "ERROR: Failed to build restore payload from $BACKUP_FILE"
     exit 1
