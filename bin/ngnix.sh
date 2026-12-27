@@ -69,25 +69,34 @@ main() {
     exit 1
   fi
 
-  local DENY_RULES_FILE
+  local DENY_RULES_FILE VALID_IPS_FILE CURRENT_DENY_FILE
   DENY_RULES_FILE=$(mktemp) || {
     echo "ERROR: Failed to create temporary file" >&2
     log_status "ERROR: Failed to create temporary file"
     exit 1
   }
-  # shellcheck disable=SC2064
-  trap "rm -f '$DENY_RULES_FILE'" EXIT
-
-  # Validate each Blocklist line at the trust boundary; malformed lines are
-  # rejected loudly and never deleted from the Blocklist (ADR-0001).
-  local VALID_IPS_FILE
   VALID_IPS_FILE=$(mktemp) || {
+    rm -f "$DENY_RULES_FILE"
+    echo "ERROR: Failed to create temporary file" >&2
+    log_status "ERROR: Failed to create temporary file"
+    exit 1
+  }
+  CURRENT_DENY_FILE=$(mktemp) || {
+    rm -f "$DENY_RULES_FILE" "$VALID_IPS_FILE"
     echo "ERROR: Failed to create temporary file" >&2
     log_status "ERROR: Failed to create temporary file"
     exit 1
   }
   # shellcheck disable=SC2064
-  trap "rm -f '$DENY_RULES_FILE' '$VALID_IPS_FILE'" EXIT
+  trap "rm -f '$DENY_RULES_FILE' '$VALID_IPS_FILE' '$CURRENT_DENY_FILE'" EXIT
+  printf '%s\n' "$CURRENT_DENY_IPS_JSON" >"$CURRENT_DENY_FILE" || {
+    echo "ERROR: Failed to write temporary deny IP file" >&2
+    log_status "ERROR: Failed to write temporary deny IP file"
+    exit 1
+  }
+
+  # Validate each Blocklist line at the trust boundary; malformed lines are
+  # rejected loudly and never deleted from the Blocklist (ADR-0001).
   filter_valid_ips "$IP_FILE" "$VALID_IPS_FILE" || {
     echo "ERROR: Failed to read IP file at $IP_FILE" >&2
     log_status "ERROR: Failed to read IP file at $IP_FILE"
@@ -101,11 +110,13 @@ main() {
     done
   fi
 
-  # Build deny rules from validated IPs, excluding already-existing denies
-  jq -Rsc --argjson existing "$CURRENT_DENY_IPS_JSON" '
-    split("\n")
+  # Build deny rules from validated IPs, excluding already-existing denies.
+  # Pass existing denies via --slurpfile, not --argjson, to avoid the 128 KiB arg limit.
+  jq -Rsc --slurpfile existing "$CURRENT_DENY_FILE" '
+    ($existing[0]) as $existing_ips
+    | split("\n")
     | map(select(length > 0))
-    | map(select(. as $ip | ($existing | index($ip) | not)))
+    | map(select(. as $ip | ($existing_ips | index($ip) | not)))
     | map({directive:"deny", address:.})
   ' "$VALID_IPS_FILE" >"$DENY_RULES_FILE" 2>&1 || {
     local jq_error

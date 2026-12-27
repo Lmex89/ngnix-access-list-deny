@@ -33,7 +33,7 @@ api_request() {
   HTTP_CODE=""
   BODY=""
 
-  local response_file
+  local response_file data_file=""
   response_file=$(mktemp)
 
   local http_code
@@ -50,18 +50,31 @@ api_request() {
   fi
 
   if [[ -n "$data" ]]; then
-    curl_args+=(-d "$data")
+    # Send payload via a temp file, not -d "$data": Linux caps one argument at 128 KiB.
+    data_file=$(mktemp) || {
+      rm -f "$response_file"
+      echo "ERROR: Failed to create temporary request file" >&2
+      log_status "ERROR: Failed to create temporary request file"
+      return 1
+    }
+    printf '%s' "$data" >"$data_file" || {
+      rm -f "$response_file" "$data_file"
+      echo "ERROR: Failed to write temporary request file" >&2
+      log_status "ERROR: Failed to write temporary request file"
+      return 1
+    }
+    curl_args+=(--data-binary "@$data_file")
   fi
 
   http_code=$(curl "${curl_args[@]}" -o "$response_file") || {
-    rm -f "$response_file"
+    rm -f "$response_file" "$data_file"
     echo "ERROR: curl request failed: $method $url" >&2
     log_status "ERROR: curl request failed: $method $url"
     return 1
   }
 
   BODY=$(cat "$response_file")
-  rm -f "$response_file"
+  rm -f "$response_file" "$data_file"
   HTTP_CODE="$http_code"
 }
 

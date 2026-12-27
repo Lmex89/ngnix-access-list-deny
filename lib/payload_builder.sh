@@ -16,10 +16,10 @@
 build_access_list_payload() {
   local current="$1" new_denies="$2"
   local preserve_order="${3:-false}"
-  jq -n \
-    --argjson c "$current" \
-    --argjson d "$new_denies" \
+  # Stream JSON over stdin, not --argjson: Linux caps one argument at 128 KiB.
+  printf '%s\n%s\n' "$current" "$new_denies" | jq -n \
     --argjson preserve_order "$preserve_order" '
+  input as $c | input as $d |
   {
     name: $c.name,
     satisfy_any: $c.satisfy_any,
