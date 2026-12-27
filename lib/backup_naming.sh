@@ -77,21 +77,23 @@ select_newest_apply_backup() {
   stem=$(_backup_stem) || return 1
   tag=$(_backup_safety_tag)
 
-  local best_file="" best_ts=0
-  local path name numeric_ts
+  local best_file="" best_ts=0 best_seq=-1
+  local path name numeric_ts numeric_seq
 
   while IFS= read -r path; do
     name="${path##*/}"
     # Quoted parts of a =~ pattern match literally, so an ID with regex
     # metacharacters cannot change the match.
-    if [[ "$name" =~ ^"$stem"_([0-9]{8})_([0-9]{6})\.json$ ]]; then
+    if [[ "$name" =~ ^"$stem"_([0-9]{8})_([0-9]{6})(_([0-9]+))?\.json$ ]]; then
       numeric_ts="${BASH_REMATCH[1]}${BASH_REMATCH[2]}"
+      numeric_seq="${BASH_REMATCH[4]:-0}"
       # 10# forces base 10 so a leading zero is never read as octal.
-      if ((10#$numeric_ts > best_ts)); then
+      if ((10#$numeric_ts > best_ts || (10#$numeric_ts == best_ts && 10#$numeric_seq > best_seq))); then
         best_ts=$((10#$numeric_ts))
+        best_seq=$((10#$numeric_seq))
         best_file="$path"
       fi
-    elif [[ "$name" =~ ^"$stem"_"$tag"_[0-9]{8}_[0-9]{6}\.json$ ]]; then
+    elif [[ "$name" =~ ^"$stem"_"$tag"_[0-9]{8}_[0-9]{6}(_[0-9]+)?\.json$ ]]; then
       : # safety backup: never selected by default
     elif [[ "$name" == "$stem"_* ]]; then
       echo "Warning: ignoring backup with unrecognised name: $name" >&2

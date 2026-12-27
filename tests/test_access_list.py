@@ -141,6 +141,48 @@ class FailurePathsMixin:
         self.assertIn("curl request failed", self.status_log_text())
         self.addCleanup(lambda: None)
 
+    def _run_with_fake_cmd(self, cmd, script_body):
+        # lib/npm_client.sh prepends system dirs to PATH, so override the command
+        # via a BASH_ENV function in the child shell.
+        hook = self.directory / f"fake_{cmd}.sh"
+        hook.write_text(f"{cmd}() {{\n{script_body}\n}}\n")
+        return self.run_script(env_extra={"BASH_ENV": str(hook)})
+
+    def test_backup_mkdir_failure_fails_loudly_without_put(self):
+        backup_path = self.directory / "access_list_backups"
+        if backup_path.exists():
+            shutil.rmtree(backup_path)
+        backup_path.write_text("not a directory")
+        result = self.run_script()
+        self.assert_fails_loudly(result)
+        self.assertTrue(
+            "Failed to" in result.stderr or "Backup directory not found" in result.stderr,
+            msg=result.stderr,
+        )
+
+    def test_backup_jq_failure_fails_loudly_without_put(self):
+        # authenticate/fetch use jq -n/-r/-e; only write_backup calls bare `jq .`.
+        result = self._run_with_fake_cmd(
+            "jq",
+            'if [[ "$1" == "." && $# -eq 1 ]]; then return 1; fi\ncommand jq "$@"',
+        )
+        self.assert_fails_loudly(result)
+        self.assertIn("Failed to write backup", result.stderr)
+        self.assertIn("Failed to write backup", self.status_log_text())
+        backup_dir = self.directory / "access_list_backups"
+        leftovers = list(backup_dir.glob("*.tmp")) if backup_dir.exists() else []
+        self.assertEqual(leftovers, [])
+
+    def test_backup_mv_failure_fails_loudly_without_put(self):
+        backup_dir = self.directory / "access_list_backups"
+        before = set(backup_dir.iterdir()) if backup_dir.exists() else set()
+        result = self._run_with_fake_cmd("mv", "return 1")
+        self.assert_fails_loudly(result)
+        self.assertIn("Failed to write backup", result.stderr)
+        self.assertIn("Failed to write backup", self.status_log_text())
+        after = set(backup_dir.iterdir()) if backup_dir.exists() else set()
+        self.assertEqual(after - before, set())
+
 
 class AccessListUpdateTest(FailurePathsMixin, unittest.TestCase):
     def setUp(self):
@@ -1089,6 +1131,65 @@ source '{REPO_ROOT}/lib/npm_client.sh'
         (self.dir / "access_list_3_20260105_000000.json").write_text("{}")
         result = self.bash(2, "select_newest_apply_backup")
         self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("Warning", result.stderr)
+
+    def test_same_second_backups_leave_two_distinct_files(self):
+        result = self.bash(
+            7,
+            "date() { echo '20261227_120000'; }\n"
+            "write_backup '{\"run\":1}'\n"
+            "write_backup '{\"run\":2}'",
+        )
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        paths = [Path(p) for p in result.stdout.strip().splitlines()]
+        self.assertEqual(len(paths), 2, msg=result.stdout)
+        self.assertNotEqual(paths[0], paths[1])
+        self.assertEqual(json.loads(paths[0].read_text()), {"run": 1})
+        self.assertEqual(json.loads(paths[1].read_text()), {"run": 2})
+
+    def test_same_second_concurrent_backups_leave_two_distinct_files(self):
+        result = self.bash(
+            7,
+            "date() { echo '20261227_120000'; }\n"
+            "write_backup '{\"run\":1}' >/dev/null &\n"
+            "p1=$!\n"
+            "write_backup '{\"run\":2}' >/dev/null &\n"
+            "p2=$!\n"
+            'wait "$p1" "$p2"',
+        )
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        files = sorted(self.dir.glob("*.json"))
+        self.assertEqual(len(files), 2, msg=files)
+        runs = sorted(json.loads(f.read_text())["run"] for f in files)
+        self.assertEqual(runs, [1, 2])
+
+    def test_same_second_safety_backups_leave_two_distinct_files(self):
+        result = self.bash(
+            7,
+            "date() { echo '20261227_120000'; }\n"
+            "write_backup '{\"run\":1}' _before_rollback\n"
+            "write_backup '{\"run\":2}' _before_rollback",
+        )
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        paths = [Path(p) for p in result.stdout.strip().splitlines()]
+        self.assertEqual(len(paths), 2, msg=result.stdout)
+        self.assertNotEqual(paths[0], paths[1])
+        self.assertEqual(json.loads(paths[0].read_text()), {"run": 1})
+        self.assertEqual(json.loads(paths[1].read_text()), {"run": 2})
+
+    def test_select_newest_handles_same_second_suffix_and_ignores_suffixed_safety(self):
+        for name in (
+            "access_list_7_20261227_115959.json",
+            "access_list_7_20261227_120000.json",
+            "access_list_7_20261227_120000_1.json",
+            "access_list_7_20261227_120000_2.json",
+            "access_list_7_20261227_120000_10.json",
+            "access_list_7_before_rollback_20261227_120001_1.json",
+        ):
+            (self.dir / name).write_text("{}")
+        result = self.bash(7, "select_newest_apply_backup")
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertEqual(Path(result.stdout.strip()).name, "access_list_7_20261227_120000_10.json")
         self.assertNotIn("Warning", result.stderr)
 
 

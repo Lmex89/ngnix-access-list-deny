@@ -154,17 +154,51 @@ write_backup() {
       ;;
   esac
 
-  mkdir -p "$BACKUP_DIR"
+  if ! mkdir -p "$BACKUP_DIR"; then
+    echo "ERROR: Failed to create backup directory $BACKUP_DIR" >&2
+    log_status "ERROR: Failed to create backup directory $BACKUP_DIR"
+    return 1
+  fi
   local backup_file
-  backup_file="$BACKUP_DIR/$backup_name"
-  local tmp_file="$backup_file.tmp"
+  local base="${backup_name%.json}"
+  local candidate="$BACKUP_DIR/$backup_name"
+  local tmp_file
+  if ! tmp_file=$(mktemp "$BACKUP_DIR/.${backup_name}.XXXXXX"); then
+    echo "ERROR: Failed to write backup $candidate" >&2
+    log_status "ERROR: Failed to write backup $candidate"
+    return 1
+  fi
 
   if ! printf '%s\n' "$json_content" | jq . >"$tmp_file"; then
     rm -f "$tmp_file"
+    echo "ERROR: Failed to write backup $candidate" >&2
+    log_status "ERROR: Failed to write backup $candidate"
+    return 1
+  fi
+
+  # Atomically claim a unique destination filename (noclobber) so two runs in
+  # the same second never overwrite each other.
+  local seq=1
+  while ! (
+    set -C
+    : >"$candidate"
+  ) 2>/dev/null; do
+    if [[ ! -e "$candidate" ]]; then
+      rm -f "$tmp_file"
+      echo "ERROR: Failed to write backup $candidate" >&2
+      log_status "ERROR: Failed to write backup $candidate"
+      return 1
+    fi
+    candidate="$BACKUP_DIR/${base}_${seq}.json"
+    seq=$((seq + 1))
+  done
+  backup_file="$candidate"
+
+  if ! mv "$tmp_file" "$backup_file"; then
+    rm -f "$tmp_file" "$backup_file"
     echo "ERROR: Failed to write backup $backup_file" >&2
     log_status "ERROR: Failed to write backup $backup_file"
     return 1
   fi
-  mv "$tmp_file" "$backup_file"
   echo "$backup_file"
 }
