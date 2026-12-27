@@ -1,13 +1,10 @@
 #!/usr/bin/env bash
 # lib/npm_client.sh - Shared NPM client functions
 # Sourced by main.sh, ngnix.sh and rollback_access_list.sh.
-# Depends on lib/env.sh (log_status) and lib/backup_naming.sh
-# (backup_name_for_suffix, publish_backup, used by write_backup):
-# the caller must source both too.
+# Depends on lib/env.sh (log_status): the caller must source it too.
 #
 # Caller contract (globals read by this module):
 #   NPM_URL, NPM_EMAIL, NPM_PASSWORD, ACCESS_LIST_ID  - from .env
-#   BACKUP_DIR   - where write_backup writes
 #   STATUS_LOG   - optional; log_status (lib/env.sh) is a no-op when unset
 #   NPM_CONNECT_TIMEOUT / NPM_MAX_TIME - optional curl timeouts (default 10 / 30)
 # Globals set by this module: TOKEN, HTTP_CODE, BODY.
@@ -112,12 +109,18 @@ fetch_access_list() {
 # ---------------------------------------------------------------------------
 # PUT the access list payload; fails (and logs) on curl error or non-200.
 # Sets BODY on success.
-# Usage: put_access_list <payload_json> <action_description>
+# Usage: put_access_list <payload_json> <action_description> [access_list_id]
 # ---------------------------------------------------------------------------
 put_access_list() {
-  local payload="$1" action="$2"
+  local payload="$1" action="$2" access_list_id="${3:-${ACCESS_LIST_ID:-}}"
 
-  api_request PUT "$NPM_URL/nginx/access-lists/$ACCESS_LIST_ID" "$payload" || return 1
+  if [[ -z "$access_list_id" ]]; then
+    echo "ERROR: Failed to $action access list: access_list_id is required" >&2
+    log_status "ERROR: Failed to $action access list: access_list_id is required"
+    return 1
+  fi
+
+  api_request PUT "$NPM_URL/nginx/access-lists/$access_list_id" "$payload" || return 1
 
   if [[ "$HTTP_CODE" -ne 200 ]]; then
     echo "ERROR: Failed to $action access list (HTTP $HTTP_CODE)" >&2
@@ -125,45 +128,4 @@ put_access_list() {
     log_status "ERROR: Failed to $action access list (HTTP $HTTP_CODE)"
     return 1
   fi
-}
-
-# ---------------------------------------------------------------------------
-# Write backup (to $BACKUP_DIR for $ACCESS_LIST_ID)
-# ---------------------------------------------------------------------------
-# Usage: write_backup <json_content> [suffix]
-# Filenames and supported suffixes are defined in lib/backup_naming.sh
-# (backup_name_for_suffix).
-# Returns: backup file path via stdout.
-_backup_error() {
-  echo "ERROR: $1" >&2
-  log_status "ERROR: $1"
-}
-
-write_backup() {
-  local json_content="$1"
-  local suffix="${2:-}"
-
-  local backup_name
-  backup_name=$(backup_name_for_suffix "$suffix") || {
-    _backup_error "Failed to write backup: cannot build its name"
-    return 1
-  }
-
-  if ! mkdir -p "$BACKUP_DIR"; then
-    _backup_error "Failed to create backup directory $BACKUP_DIR"
-    return 1
-  fi
-
-  # Fill a temp file first, then publish it, so a partial backup is never visible.
-  # "=rw" turns mktemp's 0600 back into the umask default.
-  local backup_file tmp_file=""
-  if ! tmp_file=$(mktemp "$BACKUP_DIR/.${backup_name}.XXXXXX") \
-    || ! printf '%s\n' "$json_content" | jq . >"$tmp_file" \
-    || ! chmod "=rw" "$tmp_file" \
-    || ! backup_file=$(publish_backup "$tmp_file" "$BACKUP_DIR" "$backup_name"); then
-    [[ -z "$tmp_file" ]] || rm -f "$tmp_file"
-    _backup_error "Failed to write backup $BACKUP_DIR/$backup_name"
-    return 1
-  fi
-  echo "$backup_file"
 }

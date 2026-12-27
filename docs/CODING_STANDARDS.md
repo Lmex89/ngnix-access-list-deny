@@ -108,7 +108,7 @@ Modules must:
 - Be idempotent (safe to source multiple times)
 - Not call `exit` (use `return` instead)
 - Define functions, not execute code at source time. Only exception: `lib/npm_client.sh` pins `PATH` for cron.
-- Use global variables for configuration (set by the caller)
+- Prefer explicit function arguments for module inputs (e.g. `lib/backup_naming.sh`); existing HTTP/logging globals (`NPM_URL`, `STATUS_LOG`, etc.) are set by the caller
 - State their dependencies on other modules in the header comment (`lib/npm_client.sh` needs `log_status` from `lib/env.sh`, so callers source both)
 
 ## Quality Checks

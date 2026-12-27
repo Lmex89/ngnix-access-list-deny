@@ -37,7 +37,7 @@ main() {
   fi
 
   local BACKUP_FILE
-  BACKUP_FILE=$(resolve_backup_file "${1:-}") || exit 1
+  BACKUP_FILE=$(resolve_backup_file "$BACKUP_DIR" "$ACCESS_LIST_ID" "${1:-}") || exit 1
 
   if ! jq empty "$BACKUP_FILE" >/dev/null 2>&1; then
     echo "Backup file is not valid JSON: $BACKUP_FILE" >&2
@@ -57,10 +57,6 @@ main() {
   # --- Validate live access list shape before taking a safety backup or writing ---
   require_valid_access_list "Invalid access list response from API" <<<"$CURRENT" || exit 1
 
-  # --- Save safety backup before restoring ---
-  local SAFETY_BACKUP_FILE
-  SAFETY_BACKUP_FILE=$(write_backup "$CURRENT" "_before_rollback")
-
   # --- Build restore payload ---
   # ORDERING DECISION: Rollback preserves the backup's client order (no deny-first
   # sort), but still dedupes by directive|address via the shared payload builder.
@@ -77,14 +73,18 @@ main() {
     exit 1
   }
 
-  # --- Apply rollback ---
-  put_access_list "$PAYLOAD" "restore" || exit 1
+  # --- Save safety backup, then apply rollback ---
+  local safety_suffix safety_backup_file=""
+  safety_suffix=$(safety_backup_suffix) || exit 1
+  snapshot_and_write_access_list \
+    "$BACKUP_DIR" "$ACCESS_LIST_ID" "$CURRENT" "$safety_suffix" "$PAYLOAD" "restore" \
+    safety_backup_file || exit 1
 
   echo "$BODY" | jq .
 
   log_status "INFO: Restored access list $ACCESS_LIST_ID from $BACKUP_FILE"
   echo "Restored access list from $BACKUP_FILE"
-  echo "Current state backup saved to $SAFETY_BACKUP_FILE"
+  echo "Current state backup saved to $safety_backup_file"
 }
 
 main "$@"
