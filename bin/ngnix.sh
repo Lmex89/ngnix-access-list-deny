@@ -163,11 +163,9 @@ main() {
     exit 0
   fi
 
-  # --- Backup current state (before any PUT; Dry Run always takes one) ---
-  backup_file=$(write_backup "$CURRENT")
-
-  # --- Dry-run: show what would change and stop ---
+  # --- Dry-run: back up current state, show what would change, and stop ---
   if $dry_run; then
+    backup_file=$(write_backup "$CURRENT" "_dry_run")
     echo "=== DRY RUN — no changes will be applied ===" >&2
     echo "Access list would change: $plan_differs" >&2
     if [[ -e "$pending_marker" ]]; then
@@ -184,6 +182,9 @@ main() {
     log_status "DRY-RUN: access list would change ($plan_differs); $NEW_DENY_COUNT new deny rule(s) would be added"
     exit 0
   fi
+
+  # --- Backup current state before any PUT ---
+  backup_file=$(write_backup "$CURRENT")
 
   # --- Apply update ---
   # NPM saves rules before reloading nginx, so a failed PUT can look applied on

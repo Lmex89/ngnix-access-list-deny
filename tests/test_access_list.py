@@ -403,6 +403,42 @@ class AccessListUpdateTest(FailurePathsMixin, unittest.TestCase):
         self.assertIn("Access list would change: false", result.stderr)
         self.assert_backup_count(1)
 
+    def test_apply_then_dry_run_then_rollback_restores_pre_apply_state(self):
+        # Issue #44: Dry Run backups must not shadow the pre-Apply restore point.
+        shutil.copy(ROLLBACK_SCRIPT, self.directory / "bin" / ROLLBACK_SCRIPT.name)
+        pre_apply = json.loads(json.dumps(self.current))
+
+        self.run_update("198.51.100.1\n")
+        self.assertEqual(len(self.updates), 1)
+        # Simulate NPM persisting the Apply so the Dry Run snapshots post-Apply state.
+        self.current = json.loads(json.dumps(self.updates[0]))
+
+        # Wait past the 1s timestamp granularity so Dry Run would beat Apply if un-tagged.
+        time.sleep(1.1)
+        dry_run = self.run_update("198.51.100.1\n", "--dry-run")
+        self.assertEqual(dry_run.returncode, 0, msg=dry_run.stderr)
+        dry_run_backups = list(
+            (self.directory / "access_list_backups").glob("access_list_2_dry_run_*.json")
+        )
+        self.assertEqual(len(dry_run_backups), 1)
+        self.assertEqual(json.loads(dry_run_backups[0].read_text()), self.current)
+
+        rollback = subprocess.run(
+            ["bash", str(self.directory / "bin" / "rollback_access_list.sh")],
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(rollback.returncode, 0, msg=rollback.stderr)
+        self.assertNotIn("Warning", rollback.stderr)
+        self.assertEqual(len(self.updates), 2)
+        self.assertEqual(self.updates[1]["clients"], pre_apply["clients"])
+        self.assertEqual(self.updates[1]["name"], pre_apply["name"])
+        self.assertEqual(self.updates[1]["satisfy_any"], pre_apply["satisfy_any"])
+        self.assertEqual(self.updates[1]["pass_auth"], pre_apply["pass_auth"])
+        self.assertEqual(
+            self.updates[1]["items"],
+            [{"username": "test-user", "password": ""}],
+        )
+
     def test_half_failed_put_is_resent_until_it_succeeds(self):
         # NPM can save the rules and still answer an error (nginx reload failed).
         marker = self.directory / ".apply_pending_2"
@@ -857,6 +893,25 @@ class RollbackTest(FailurePathsMixin, unittest.TestCase):
         self.assertEqual(result.returncode, 0, msg=result.stderr)
         addresses = {c["address"] for c in self.updates[0]["clients"]}
         self.assertIn("192.168.88.1", addresses)
+
+    def test_explicit_restore_of_dry_run_and_safety_backups_by_path_and_name(self):
+        backup_dir = self.directory / "access_list_backups"
+        cases = [
+            ("access_list_2_dry_run_20260107_100000.json", "198.51.100.21"),
+            ("access_list_2_before_rollback_20260107_100001.json", "198.51.100.22"),
+        ]
+        for filename, ip in cases:
+            data = dict(self.backup_fixture, clients=[{"directive": "deny", "address": ip}])
+            path = backup_dir / filename
+            path.write_text(json.dumps(data))
+            for arg_kind, arg in (("path", str(path)), ("name", filename)):
+                with self.subTest(filename=filename, arg_kind=arg_kind):
+                    before_count = len(self.updates)
+                    result = self.run_rollback(arg)
+                    self.assertEqual(result.returncode, 0, msg=result.stderr)
+                    self.assertEqual(len(self.updates), before_count + 1)
+                    addresses = {c["address"] for c in self.updates[-1]["clients"]}
+                    self.assertEqual(addresses, {ip, "all"})
 
     def test_rollback_writes_before_rollback_safety_backup_with_current_state(self):
         backup_dir = self.directory / "access_list_backups"
@@ -1429,6 +1484,13 @@ source '{REPO_ROOT}/lib/npm_client.sh'
         self.assertRegex(apply_name, r"^access_list_7_\d{8}_\d{6}\.json$")
         self.assertRegex(safety_name, r"^access_list_7_before_rollback_\d{8}_\d{6}\.json$")
 
+    def test_dry_run_backup_name_and_write_backup(self):
+        result = self.bash(7, "dry_run_backup_name; echo; write_backup '{}' _dry_run")
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        name, path = result.stdout.strip().splitlines()
+        self.assertRegex(name, r"^access_list_7_dry_run_\d{8}_\d{6}\.json$")
+        self.assertRegex(Path(path).name, r"^access_list_7_dry_run_\d{8}_\d{6}\.json$")
+
     def test_write_backup_uses_naming_authority(self):
         result = self.bash(7, "write_backup '{}'; write_backup '{}' _before_rollback")
         self.assertEqual(result.returncode, 0, msg=result.stderr)
@@ -1500,6 +1562,22 @@ source '{REPO_ROOT}/lib/npm_client.sh'
         self.assertEqual(json.loads(paths[0].read_text()), {"run": 1})
         self.assertEqual(json.loads(paths[1].read_text()), {"run": 2})
 
+    def test_same_second_dry_run_backups_leave_two_distinct_files(self):
+        result = self.bash(
+            7,
+            "date() { echo '20261227_120000'; }\n"
+            "write_backup '{\"run\":1}' _dry_run\n"
+            "write_backup '{\"run\":2}' _dry_run",
+        )
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        paths = [Path(p) for p in result.stdout.strip().splitlines()]
+        self.assertEqual(len(paths), 2, msg=result.stdout)
+        self.assertNotEqual(paths[0], paths[1])
+        self.assertRegex(paths[0].name, r"^access_list_7_dry_run_20261227_120000\.json$")
+        self.assertRegex(paths[1].name, r"^access_list_7_dry_run_20261227_120000_1\.json$")
+        self.assertEqual(json.loads(paths[0].read_text()), {"run": 1})
+        self.assertEqual(json.loads(paths[1].read_text()), {"run": 2})
+
     def test_backup_permissions_follow_umask(self):
         result = self.bash("2", 'umask 022; f=$(write_backup "{}"); stat -c %a "$f"')
         self.assertEqual(result.stdout.strip(), "644", msg=result.stderr)
@@ -1517,6 +1595,25 @@ source '{REPO_ROOT}/lib/npm_client.sh'
         result = self.bash(7, "select_newest_apply_backup")
         self.assertEqual(result.returncode, 0, msg=result.stderr)
         self.assertEqual(Path(result.stdout.strip()).name, "access_list_7_20261227_120000_10.json")
+        self.assertNotIn("Warning", result.stderr)
+
+    def test_select_newest_ignores_dry_run_backups_without_warning(self):
+        for name in (
+            "access_list_7_20261227_120000.json",
+            "access_list_7_dry_run_20261227_120005.json",
+            "access_list_7_dry_run_20261227_120005_1.json",
+        ):
+            (self.dir / name).write_text("{}")
+        result = self.bash(7, "select_newest_apply_backup")
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertEqual(Path(result.stdout.strip()).name, "access_list_7_20261227_120000.json")
+        self.assertNotIn("Warning", result.stderr)
+
+    def test_only_dry_run_backups_gives_clear_error_without_warning(self):
+        (self.dir / "access_list_7_dry_run_20261227_120005.json").write_text("{}")
+        result = self.bash(7, "select_newest_apply_backup")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("No backup files found", result.stderr)
         self.assertNotIn("Warning", result.stderr)
 
 

@@ -158,7 +158,7 @@ bash bin/rollback_access_list.sh ./access_list_backups/access_list_2_20260410_12
 - **Auto-backup on update**: When `bin/ngnix.sh` is going to write (and on every `--dry-run`), it saves the full current access list to `access_list_backups/` with timestamp. A run with no changes writes nothing.
 - **Unfinished update**: `.apply_pending_<ACCESS_LIST_ID>` at the repo root means an update was sent but not confirmed, so deny rules may not be enforced yet. The next Apply re-sends it, and the file clears itself once that succeeds.
 - **Safety backup before restore**: When `bin/rollback_access_list.sh` runs, it saves current state before restoring from backup.
-- **Default restore target**: With no argument, rollback restores the newest Apply backup. `*_before_rollback_*` safety snapshots are skipped; pass one explicitly to restore it. Rollback also dedupes rules and blanks passwords.
+- **Default restore target**: With no argument, rollback restores the newest Apply backup. `*_dry_run_*` backups and `*_before_rollback_*` safety snapshots are skipped; pass one explicitly to restore it. Rollback also dedupes rules and blanks passwords.
 - **Rule order on restore**: Rollback restores the backup's original order. Older backups may put allow rules before deny rules; check the order after restoring.
 - **Backup format**: Plain JSON, human-readable, includes all rules, items, and metadata.
 - **Never deleted**: Backups are kept indefinitely; manually clean up old ones or add retention to `.gitignore`.

@@ -5,15 +5,16 @@
 # so callers must source it before using write_backup.
 #
 # Naming scheme (BACKUP_DIR / ACCESS_LIST_ID are caller-provided globals):
-#   Apply backup:   access_list_${ACCESS_LIST_ID}_YYYYMMDD_HHMMSS.json
-#   Safety backup:  access_list_${ACCESS_LIST_ID}_before_rollback_YYYYMMDD_HHMMSS.json
-#   Either may end in _<seq> (before .json) when the same second is already taken.
+#   Apply backup:    access_list_${ACCESS_LIST_ID}_YYYYMMDD_HHMMSS.json
+#   Dry Run backup:  access_list_${ACCESS_LIST_ID}_dry_run_YYYYMMDD_HHMMSS.json
+#   Safety backup:   access_list_${ACCESS_LIST_ID}_before_rollback_YYYYMMDD_HHMMSS.json
+#   Any of them may end in _<seq> (before .json) when the same second is already taken.
 #
 # Caller contract (globals read by this module):
 #   ACCESS_LIST_ID  — from .env
 #   BACKUP_DIR      — directory where backups are stored
 #
-# Every piece of the scheme (stem, safety tag, timestamp format) is defined
+# Every piece of the scheme (stem, tags, timestamp format) is defined
 # once below; the writer and the selector both derive from these helpers.
 
 # BACKUP_DIR is provided by the caller, not assigned here.
@@ -33,6 +34,11 @@ _backup_safety_tag() {
   printf 'before_rollback'
 }
 
+# Tag that marks a Dry Run backup.
+_backup_dry_run_tag() {
+  printf 'dry_run'
+}
+
 # Current timestamp in the scheme's format.
 _backup_timestamp() {
   date '+%Y%m%d_%H%M%S'
@@ -50,13 +56,22 @@ apply_backup_name() {
   printf '%s_%s.json' "$stem" "$stamp"
 }
 
-# Filename for a before_rollback safety backup stamped with the current time.
-safety_backup_name() {
-  local stem tag stamp
+# Filename for a tagged backup stamped with the current time.
+_tagged_backup_name() {
+  local tag="$1" stem stamp
   stem=$(_backup_stem) || return 1
-  tag=$(_backup_safety_tag)
   stamp=$(_backup_timestamp) || return 1
   printf '%s_%s_%s.json' "$stem" "$tag" "$stamp"
+}
+
+# Filename for a before_rollback safety backup stamped with the current time.
+safety_backup_name() {
+  _tagged_backup_name "$(_backup_safety_tag)"
+}
+
+# Filename for a dry_run backup stamped with the current time.
+dry_run_backup_name() {
+  _tagged_backup_name "$(_backup_dry_run_tag)"
 }
 
 # ---------------------------------------------------------------------------
@@ -85,18 +100,19 @@ publish_backup() {
 
 # Pick the newest Apply backup by parsing the real YYYYMMDD_HHMMSS timestamp
 # from each filename and comparing as integers (with optional _<seq> suffix
-# tie-breaking same-second backups).  Safety backups never match the Apply
-# pattern, so they are excluded.
+# tie-breaking same-second backups).  Safety and Dry Run backups never match
+# the Apply pattern, so they are excluded.
 #
-# Files that look like backups for this access list but fit neither naming
-# pattern are reported on stderr and ignored.
+# Files that look like backups for this access list but fit none of the
+# naming patterns are reported on stderr and ignored.
 #
 # Prints the full path of the newest file and returns 0.
 # Returns 1 with a diagnostic on stderr when no Apply backup exists.
 select_newest_apply_backup() {
-  local stem tag
+  local stem safety_tag dry_run_tag
   stem=$(_backup_stem) || return 1
-  tag=$(_backup_safety_tag)
+  safety_tag=$(_backup_safety_tag)
+  dry_run_tag=$(_backup_dry_run_tag)
 
   local best_file="" best_ts=0 best_seq=-1
   local path name numeric_ts numeric_seq
@@ -114,8 +130,8 @@ select_newest_apply_backup() {
         best_seq=$((10#$numeric_seq))
         best_file="$path"
       fi
-    elif [[ "$name" =~ ^"$stem"_"$tag"_[0-9]{8}_[0-9]{6}(_[0-9]+)?\.json$ ]]; then
-      : # safety backup: never selected by default
+    elif [[ "$name" =~ ^"$stem"_("$safety_tag"|"$dry_run_tag")_[0-9]{8}_[0-9]{6}(_[0-9]+)?\.json$ ]]; then
+      : # safety and Dry Run backups: never selected by default
     elif [[ "$name" == "$stem"_* ]]; then
       echo "Warning: ignoring backup with unrecognised name: $name" >&2
     fi

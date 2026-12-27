@@ -2,8 +2,8 @@
 # lib/npm_client.sh - Shared NPM client functions
 # Sourced by main.sh, ngnix.sh and rollback_access_list.sh.
 # Depends on lib/env.sh (log_status) and lib/backup_naming.sh (apply_backup_name,
-# safety_backup_name, publish_backup, used by write_backup): the caller must
-# source both too.
+# dry_run_backup_name, safety_backup_name, publish_backup, used by write_backup):
+# the caller must source both too.
 #
 # Caller contract (globals read by this module):
 #   NPM_URL, NPM_EMAIL, NPM_PASSWORD, ACCESS_LIST_ID  - from .env
@@ -131,8 +131,9 @@ put_access_list() {
 # Write backup (to $BACKUP_DIR for $ACCESS_LIST_ID)
 # ---------------------------------------------------------------------------
 # Usage: write_backup <json_content> [suffix]
-# Suffix "_before_rollback" produces a safety backup; empty suffix an Apply
-# backup.  Filenames come from lib/backup_naming.sh (the naming authority).
+# Suffix "_before_rollback" produces a safety backup, "_dry_run" a Dry Run
+# backup, and empty suffix an Apply backup.  Filenames come from
+# lib/backup_naming.sh (the naming authority).
 # Returns: backup file path via stdout.
 _backup_error() {
   echo "ERROR: $1" >&2
@@ -143,10 +144,11 @@ write_backup() {
   local json_content="$1"
   local suffix="${2:-}"
 
-  # Suffix is a closed set: empty (apply backup) or "_before_rollback" (safety).
+  # Suffix is a closed set: empty (apply), "_dry_run", or "_before_rollback" (safety).
   local backup_name
   case "$suffix" in
     "") backup_name=$(apply_backup_name) ;;
+    _dry_run) backup_name=$(dry_run_backup_name) ;;
     _before_rollback) backup_name=$(safety_backup_name) ;;
     *)
       _backup_error "write_backup: unknown backup suffix '$suffix'"
