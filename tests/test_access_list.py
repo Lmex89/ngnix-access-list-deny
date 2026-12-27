@@ -16,6 +16,76 @@ ROLLBACK_SCRIPT = REPO_ROOT / "bin" / "rollback_access_list.sh"
 SCRAPE_SCRIPT = REPO_ROOT / "bin" / "logs_reader_access_list.sh"
 
 
+def setup_sandbox(directory, *scripts):
+    if scripts:
+        bin_dir = directory / "bin"
+        bin_dir.mkdir(exist_ok=True)
+        for script in scripts:
+            shutil.copy(script, bin_dir / script.name)
+    shutil.copytree(REPO_ROOT / "lib", directory / "lib")
+
+
+def make_npm_handler(state):
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def respond(self, data):
+            self.respond_status(200, data)
+
+        def respond_status(self, status, data):
+            encoded = json.dumps(data).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(encoded)
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            if state.auth_status != 200:
+                self.respond_status(state.auth_status, {"error": "nope"})
+                return
+            self.respond({"token": "test-token"})
+
+        def do_GET(self):
+            if state.get_status != 200:
+                self.respond_status(state.get_status, {"error": "boom"})
+                return
+            if state.delay:
+                time.sleep(state.delay)
+            self.respond(state.current)
+
+        def do_PUT(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if state.put_status != 200:
+                self.respond_status(state.put_status, {"error": "boom"})
+                return
+            state.updates.append(body)
+            self.respond(body)
+
+    return Handler
+
+
+def start_mock_npm(test_case):
+    test_case.updates = []
+    test_case.auth_status = 200
+    test_case.get_status = 200
+    test_case.put_status = 200
+    test_case.delay = 0
+    server = ThreadingHTTPServer(("127.0.0.1", 0), make_npm_handler(test_case))
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    test_case.server = server
+    test_case.thread = thread
+    test_case.addCleanup(server.server_close)
+    test_case.addCleanup(thread.join)
+    test_case.addCleanup(server.shutdown)
+    (test_case.directory / ".env").write_text(
+        f"NPM_URL=http://127.0.0.1:{server.server_port}/api\n"
+        "NPM_EMAIL=test@example.invalid\nNPM_PASSWORD=test\nACCESS_LIST_ID=2\n"
+    )
+
+
 class FailurePathsMixin:
     """Failure-path tests shared by Apply and Rollback (both use lib/npm_client.sh).
 
@@ -71,15 +141,48 @@ class FailurePathsMixin:
         self.assertIn("curl request failed", self.status_log_text())
         self.addCleanup(lambda: None)
 
+    def _run_with_fake_cmd(self, cmd, script_body):
+        # lib/npm_client.sh prepends system dirs to PATH, so override the command
+        # via a BASH_ENV function in the child shell.
+        hook = self.directory / f"fake_{cmd}.sh"
+        hook.write_text(f"{cmd}() {{\n{script_body}\n}}\n")
+        return self.run_script(env_extra={"BASH_ENV": str(hook)})
+
+    def assert_backup_step_failure(self, command, body, message="Failed to write backup"):
+        """A failing Backup step aborts, is logged, leaves no files and sends no PUT."""
+        backup_dir = self.directory / "access_list_backups"
+        before = set(backup_dir.iterdir()) if backup_dir.exists() else set()
+        result = self._run_with_fake_cmd(command, body)
+        self.assert_fails_loudly(result)
+        self.assertIn(message, result.stderr)
+        self.assertIn(message, self.status_log_text())
+        after = set(backup_dir.iterdir()) if backup_dir.exists() else set()
+        self.assertEqual(after - before, set())
+
+    def test_backup_mkdir_failure_fails_loudly_without_put(self):
+        self.assert_backup_step_failure("mkdir", "return 1", "Failed to create backup directory")
+
+    def test_backup_jq_failure_fails_loudly_without_put(self):
+        # authenticate/fetch use jq -n/-r/-e; only write_backup calls bare `jq .`.
+        self.assert_backup_step_failure(
+            "jq", 'if [[ "$1" == "." && $# -eq 1 ]]; then return 1; fi\ncommand jq "$@"'
+        )
+
+    def test_backup_publish_failure_fails_loudly_without_put(self):
+        self.assert_backup_step_failure("ln", "return 1")
+
+    def test_backup_timestamp_failure_fails_loudly_without_put(self):
+        self.assert_backup_step_failure(
+            "date", 'if [[ "$1" == "+%Y%m%d_%H%M%S" ]]; then return 1; fi\ncommand date "$@"'
+        )
+
 
 class AccessListUpdateTest(FailurePathsMixin, unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
         self.directory = Path(self.temp.name)
-        bin_dir = self.directory / "bin"
-        bin_dir.mkdir()
-        shutil.copy(SCRIPT, bin_dir / "ngnix.sh")
-        shutil.copytree(REPO_ROOT / "lib", self.directory / "lib")
+        setup_sandbox(self.directory, SCRIPT)
         self.current = {
             "name": "block-up",
             "satisfy_any": True,
@@ -91,65 +194,7 @@ class AccessListUpdateTest(FailurePathsMixin, unittest.TestCase):
                 {"directive": "allow", "address": "0.0.0.0/0"},
             ],
         }
-        self.updates = []
-        self.auth_status = 200
-        self.get_status = 200
-        self.put_status = 200
-        self.delay = 0
-        test = self
-
-        class Handler(BaseHTTPRequestHandler):
-            def log_message(self, *args):
-                pass
-
-            def respond(self, data):
-                data = json.dumps(data).encode()
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.end_headers()
-                self.wfile.write(data)
-
-            def respond_status(self, status, data):
-                data = json.dumps(data).encode()
-                self.send_response(status)
-                self.send_header("Content-Type", "application/json")
-                self.end_headers()
-                self.wfile.write(data)
-
-            def do_POST(self):
-                self.rfile.read(int(self.headers["Content-Length"]))
-                if test.auth_status != 200:
-                    self.respond_status(test.auth_status, {"error": "nope"})
-                    return
-                self.respond({"token": "test-token"})
-
-            def do_GET(self):
-                if test.get_status != 200:
-                    self.respond_status(test.get_status, {"error": "boom"})
-                    return
-                if test.delay:
-                    time.sleep(test.delay)
-                self.respond(test.current)
-
-            def do_PUT(self):
-                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-                if test.put_status != 200:
-                    self.respond_status(test.put_status, {"error": "boom"})
-                    return
-                test.updates.append(body)
-                self.respond(body)
-
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
-        self.thread.start()
-        self.addCleanup(self.temp.cleanup)
-        self.addCleanup(self.server.server_close)
-        self.addCleanup(self.thread.join)
-        self.addCleanup(self.server.shutdown)
-        (self.directory / ".env").write_text(
-            f"NPM_URL=http://127.0.0.1:{self.server.server_port}/api\n"
-            "NPM_EMAIL=test@example.invalid\nNPM_PASSWORD=test\nACCESS_LIST_ID=2\n"
-        )
+        start_mock_npm(self)
 
     def run_script(self, env_extra=None):
         (self.directory / "client_ips.txt").write_text("198.51.100.1\n")
@@ -368,16 +413,9 @@ class RollbackTest(FailurePathsMixin, unittest.TestCase):
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
         self.directory = Path(self.temp.name)
-        bin_dir = self.directory / "bin"
-        bin_dir.mkdir()
-        shutil.copy(ROLLBACK_SCRIPT, bin_dir / "rollback_access_list.sh")
-        lib_dir = self.directory / "lib"
-        lib_dir.mkdir()
-        shutil.copy(REPO_ROOT / "lib" / "npm_client.sh", lib_dir / "npm_client.sh")
-        shutil.copy(REPO_ROOT / "lib" / "env.sh", lib_dir / "env.sh")
-        shutil.copy(REPO_ROOT / "lib" / "payload_builder.sh", lib_dir / "payload_builder.sh")
-        shutil.copy(REPO_ROOT / "lib" / "backup_naming.sh", lib_dir / "backup_naming.sh")
+        setup_sandbox(self.directory, ROLLBACK_SCRIPT)
 
         self.backup_fixture = {
             "name": "block-up",
@@ -402,66 +440,7 @@ class RollbackTest(FailurePathsMixin, unittest.TestCase):
             ],
         }
 
-        self.updates = []
-        self.auth_status = 200
-        self.get_status = 200
-        self.put_status = 200
-        self.delay = 0
-        test = self
-
-        class Handler(BaseHTTPRequestHandler):
-            def log_message(self, *args):
-                pass
-
-            def respond(self, data):
-                data = json.dumps(data).encode()
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.end_headers()
-                self.wfile.write(data)
-
-            def respond_status(self, status, data):
-                data = json.dumps(data).encode()
-                self.send_response(status)
-                self.send_header("Content-Type", "application/json")
-                self.end_headers()
-                self.wfile.write(data)
-
-            def do_POST(self):
-                self.rfile.read(int(self.headers["Content-Length"]))
-                if test.auth_status != 200:
-                    self.respond_status(test.auth_status, {"error": "nope"})
-                    return
-                self.respond({"token": "test-token"})
-
-            def do_GET(self):
-                if test.get_status != 200:
-                    self.respond_status(test.get_status, {"error": "boom"})
-                    return
-                if test.delay:
-                    time.sleep(test.delay)
-                self.respond(test.current)
-
-            def do_PUT(self):
-                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-                if test.put_status != 200:
-                    self.respond_status(test.put_status, {"error": "boom"})
-                    return
-                test.updates.append(body)
-                self.respond(body)
-
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
-        self.thread.start()
-        self.addCleanup(self.temp.cleanup)
-        self.addCleanup(self.server.server_close)
-        self.addCleanup(self.thread.join)
-        self.addCleanup(self.server.shutdown)
-
-        (self.directory / ".env").write_text(
-            f"NPM_URL=http://127.0.0.1:{self.server.server_port}/api\n"
-            "NPM_EMAIL=test@example.invalid\nNPM_PASSWORD=test\nACCESS_LIST_ID=2\n"
-        )
+        start_mock_npm(self)
 
         # Create backup dir with fixture
         backup_dir = self.directory / "access_list_backups"
@@ -706,14 +685,9 @@ class ScrapeTest(unittest.TestCase):
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
-        self.directory = Path(self.temp.name)
-        bin_dir = self.directory / "bin"
-        bin_dir.mkdir()
-        shutil.copy(SCRAPE_SCRIPT, bin_dir / "logs_reader_access_list.sh")
-        (self.directory / "lib").mkdir()
-        shutil.copy(REPO_ROOT / "lib" / "env.sh", self.directory / "lib" / "env.sh")
-        shutil.copy(REPO_ROOT / "lib" / "ipv4_validator.sh", self.directory / "lib" / "ipv4_validator.sh")
         self.addCleanup(self.temp.cleanup)
+        self.directory = Path(self.temp.name)
+        setup_sandbox(self.directory, SCRAPE_SCRIPT)
 
         (self.directory / ".env").write_text(
             "DOCKER_CONTAINER_NAME=fake\n"
@@ -926,17 +900,100 @@ class ScrapeTest(unittest.TestCase):
         # 203.0.113.5 should appear exactly once (no duplicate)
         self.assertEqual(ips.count("203.0.113.5"), 1)
 
+    # --- Issue #48: Scrape read/write failures exit non-zero ---
+
+    def test_invalid_lines_to_read_fails(self):
+        for bad_value in ("abc", "0", "-5", "10abc"):
+            with self.subTest(lines_to_read=bad_value):
+                (self.directory / ".env").write_text(
+                    "DOCKER_CONTAINER_NAME=fake\n"
+                    "DOCKER_CONTAINER_LOG=/var/log/fake.log\n"
+                    "FILTER_PATTERN=denied\n"
+                    f"LINES_TO_READ={bad_value}\n"
+                )
+                result = self.run_scrape_with_fake_docker(
+                    self.RUNNING,
+                    "echo '[Client 10.0.0.1] denied'; exit 0",
+                )
+                self.assertNotEqual(result.returncode, 0, msg=f"LINES_TO_READ={bad_value}")
+                self.assertIn("LINES_TO_READ", result.stderr)
+
+    def test_invalid_lines_to_read_fails_even_with_zero_matches(self):
+        (self.directory / ".env").write_text(
+            "DOCKER_CONTAINER_NAME=fake\n"
+            "DOCKER_CONTAINER_LOG=/var/log/fake.log\n"
+            "FILTER_PATTERN=denied\n"
+            "LINES_TO_READ=notanumber\n"
+        )
+        result = self.run_scrape_with_fake_docker(self.RUNNING, "exit 1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("LINES_TO_READ", result.stderr)
+
+    def test_output_file_is_directory_fails_without_claiming_no_ips(self):
+        (self.directory / "logs.txt").mkdir()
+        result = self.run_scrape_with_fake_docker(
+            self.RUNNING,
+            "echo '[Client 10.0.0.1] denied'; exit 0",
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Failed to write", result.stderr)
+        self.assertNotIn("No valid client IPs found", result.stderr)
+
+    def assert_stale_logs_not_rescanned(self, docker_exec_body):
+        if os.geteuid() == 0:
+            self.skipTest("chmod 0444 does not block writes as root")
+        stale = self.directory / "logs.txt"
+        stale.write_text("[Client 192.0.2.99] stale\n")
+        stale.chmod(0o444)
+        self.addCleanup(lambda: stale.chmod(0o644) if stale.exists() else None)
+        result = self.run_scrape_with_fake_docker(self.RUNNING, docker_exec_body)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Failed to write", result.stderr)
+        ip_file = self.directory / "client_ips.txt"
+        ips = ip_file.read_text() if ip_file.exists() else ""
+        self.assertNotIn("192.0.2.99", ips)
+
+    def test_output_file_write_failure_fails_without_rescanning_stale_logs(self):
+        self.assert_stale_logs_not_rescanned("echo '[Client 10.0.0.1] denied'; exit 0")
+
+    def test_output_file_write_failure_on_zero_matches_fails_without_rescanning_stale_logs(self):
+        self.assert_stale_logs_not_rescanned("exit 1")
+
+    def test_ip_extraction_failure_fails_without_claiming_no_ips(self):
+        fixture = self.directory / "fixture.log"
+        fixture.write_text("[Client 203.0.113.5] denied\n")
+        hook = self.directory / "hook.sh"
+        hook.write_text("sort() { return 2; }\n")
+        result = subprocess.run(
+            ["bash", str(self.directory / "bin" / "logs_reader_access_list.sh"), str(fixture)],
+            capture_output=True, text=True, timeout=20,
+            env={**os.environ, "BASH_ENV": str(hook)},
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Failed to extract", result.stderr)
+        self.assertNotIn("No valid client IPs found", result.stderr)
+
+    def test_unreadable_input_file_fails_without_claiming_no_ips(self):
+        if os.geteuid() == 0:
+            self.skipTest("chmod 0000 does not block reads as root")
+        fixture = self.directory / "fixture.log"
+        fixture.write_text("[Client 203.0.113.5] denied\n")
+        fixture.chmod(0o000)
+        self.addCleanup(lambda: fixture.chmod(0o644) if fixture.exists() else None)
+        result = self.run_scrape(str(fixture))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Failed to read log file", result.stderr)
+        self.assertNotIn("No valid client IPs found", result.stderr)
+
 
 class ConfigLoaderTest(unittest.TestCase):
     """Tests for lib/env.sh edge cases."""
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
-        self.directory = Path(self.temp.name)
-        lib_dir = self.directory / "lib"
-        lib_dir.mkdir()
-        shutil.copy(REPO_ROOT / "lib" / "env.sh", lib_dir / "env.sh")
         self.addCleanup(self.temp.cleanup)
+        self.directory = Path(self.temp.name)
+        setup_sandbox(self.directory)
 
     def run_loader(self, env_text, required, body=""):
         """Write .env (if given), source env.sh, init_env, then run body."""
@@ -1029,46 +1086,37 @@ class ConfigLoaderTest(unittest.TestCase):
 class ScriptConfigFailureTest(unittest.TestCase):
     """Each real script rejects a bad .env loudly, before doing any work."""
 
-    SCRIPTS = [
-        (SCRIPT, ["lib/env.sh", "lib/backup_naming.sh", "lib/npm_client.sh", "lib/payload_builder.sh", "lib/ipv4_validator.sh"]),
-        (ROLLBACK_SCRIPT, ["lib/env.sh", "lib/backup_naming.sh", "lib/npm_client.sh", "lib/payload_builder.sh"]),
-        (SCRAPE_SCRIPT, ["lib/env.sh", "lib/ipv4_validator.sh"]),
-    ]
+    SCRIPTS = (SCRIPT, ROLLBACK_SCRIPT, SCRAPE_SCRIPT)
 
-    def run_script(self, script, libs, env_text):
+    def run_script(self, script, env_text):
         with tempfile.TemporaryDirectory() as temp:
             directory = Path(temp)
-            bin_dir = directory / "bin"
-            bin_dir.mkdir()
-            shutil.copy(script, bin_dir / script.name)
-            (directory / "lib").mkdir()
-            for lib in libs:
-                shutil.copy(REPO_ROOT / lib, directory / lib)
+            setup_sandbox(directory, script)
             if env_text is not None:
                 (directory / ".env").write_text(env_text)
             return subprocess.run(
-                ["bash", str(bin_dir / script.name)],
+                ["bash", str(directory / "bin" / script.name)],
                 capture_output=True, text=True, timeout=10,
             )
 
     def test_missing_env_file_fails_in_every_script(self):
-        for script, libs in self.SCRIPTS:
+        for script in self.SCRIPTS:
             with self.subTest(script=script.name):
-                result = self.run_script(script, libs, None)
+                result = self.run_script(script, None)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(".env file not found", result.stderr)
 
     def test_malformed_env_fails_in_every_script(self):
-        for script, libs in self.SCRIPTS:
+        for script in self.SCRIPTS:
             with self.subTest(script=script.name):
-                result = self.run_script(script, libs, "not a valid line\n")
+                result = self.run_script(script, "not a valid line\n")
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("Malformed line", result.stderr)
 
     def test_unset_required_var_fails_in_every_script(self):
-        for script, libs in self.SCRIPTS:
+        for script in self.SCRIPTS:
             with self.subTest(script=script.name):
-                result = self.run_script(script, libs, "UNRELATED=1\n")
+                result = self.run_script(script, "UNRELATED=1\n")
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("is not set", result.stderr)
 
@@ -1079,12 +1127,8 @@ class MainPipelineTest(unittest.TestCase):
     def run_main(self, reader_exit, nginx_exit):
         with tempfile.TemporaryDirectory() as temp:
             directory = Path(temp)
+            setup_sandbox(directory, REPO_ROOT / "bin" / "main.sh")
             bin_dir = directory / "bin"
-            bin_dir.mkdir()
-            shutil.copy(REPO_ROOT / "bin" / "main.sh", bin_dir / "main.sh")
-            (directory / "lib").mkdir()
-            for lib in ("lib/env.sh", "lib/npm_client.sh"):
-                shutil.copy(REPO_ROOT / lib, directory / lib)
             (bin_dir / "logs_reader_access_list.sh").write_text(
                 f"#!/usr/bin/env bash\nexit {reader_exit}\n")
             (bin_dir / "ngnix.sh").write_text(
@@ -1165,6 +1209,69 @@ source '{REPO_ROOT}/lib/npm_client.sh'
         (self.dir / "access_list_3_20260105_000000.json").write_text("{}")
         result = self.bash(2, "select_newest_apply_backup")
         self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("Warning", result.stderr)
+
+    def test_same_second_backups_leave_two_distinct_files(self):
+        result = self.bash(
+            7,
+            "date() { echo '20261227_120000'; }\n"
+            "write_backup '{\"run\":1}'\n"
+            "write_backup '{\"run\":2}'",
+        )
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        paths = [Path(p) for p in result.stdout.strip().splitlines()]
+        self.assertEqual(len(paths), 2, msg=result.stdout)
+        self.assertNotEqual(paths[0], paths[1])
+        self.assertEqual(json.loads(paths[0].read_text()), {"run": 1})
+        self.assertEqual(json.loads(paths[1].read_text()), {"run": 2})
+
+    def test_same_second_concurrent_backups_leave_two_distinct_files(self):
+        result = self.bash(
+            7,
+            "date() { echo '20261227_120000'; }\n"
+            "write_backup '{\"run\":1}' >/dev/null &\n"
+            "p1=$!\n"
+            "write_backup '{\"run\":2}' >/dev/null &\n"
+            "p2=$!\n"
+            'wait "$p1" "$p2"',
+        )
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        files = sorted(self.dir.glob("*.json"))
+        self.assertEqual(len(files), 2, msg=files)
+        runs = sorted(json.loads(f.read_text())["run"] for f in files)
+        self.assertEqual(runs, [1, 2])
+
+    def test_same_second_safety_backups_leave_two_distinct_files(self):
+        result = self.bash(
+            7,
+            "date() { echo '20261227_120000'; }\n"
+            "write_backup '{\"run\":1}' _before_rollback\n"
+            "write_backup '{\"run\":2}' _before_rollback",
+        )
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        paths = [Path(p) for p in result.stdout.strip().splitlines()]
+        self.assertEqual(len(paths), 2, msg=result.stdout)
+        self.assertNotEqual(paths[0], paths[1])
+        self.assertEqual(json.loads(paths[0].read_text()), {"run": 1})
+        self.assertEqual(json.loads(paths[1].read_text()), {"run": 2})
+
+    def test_backup_permissions_follow_umask(self):
+        result = self.bash("2", 'umask 022; f=$(write_backup "{}"); stat -c %a "$f"')
+        self.assertEqual(result.stdout.strip(), "644", msg=result.stderr)
+
+    def test_select_newest_handles_same_second_suffix_and_ignores_suffixed_safety(self):
+        for name in (
+            "access_list_7_20261227_115959.json",
+            "access_list_7_20261227_120000.json",
+            "access_list_7_20261227_120000_1.json",
+            "access_list_7_20261227_120000_2.json",
+            "access_list_7_20261227_120000_10.json",
+            "access_list_7_before_rollback_20261227_120001_1.json",
+        ):
+            (self.dir / name).write_text("{}")
+        result = self.bash(7, "select_newest_apply_backup")
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertEqual(Path(result.stdout.strip()).name, "access_list_7_20261227_120000_10.json")
         self.assertNotIn("Warning", result.stderr)
 
 

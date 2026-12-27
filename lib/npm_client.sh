@@ -2,7 +2,8 @@
 # lib/npm_client.sh - Shared NPM client functions
 # Sourced by main.sh, ngnix.sh and rollback_access_list.sh.
 # Depends on lib/env.sh (log_status) and lib/backup_naming.sh (apply_backup_name,
-# safety_backup_name, used by write_backup): the caller must source both too.
+# safety_backup_name, publish_backup, used by write_backup): the caller must
+# source both too.
 #
 # Caller contract (globals read by this module):
 #   NPM_URL, NPM_EMAIL, NPM_PASSWORD, ACCESS_LIST_ID  - from .env
@@ -136,8 +137,12 @@ put_access_list() {
 # Usage: write_backup <json_content> [suffix]
 # Suffix "_before_rollback" produces a safety backup; empty suffix an Apply
 # backup.  Filenames come from lib/backup_naming.sh (the naming authority).
-# Returns: backup file path via stdout. Written to a temp file first so a
-# failed jq never leaves a truncated backup behind.
+# Returns: backup file path via stdout.
+_backup_error() {
+  echo "ERROR: $1" >&2
+  log_status "ERROR: $1"
+}
+
 write_backup() {
   local json_content="$1"
   local suffix="${2:-}"
@@ -145,26 +150,32 @@ write_backup() {
   # Suffix is a closed set: empty (apply backup) or "_before_rollback" (safety).
   local backup_name
   case "$suffix" in
-    "") backup_name=$(apply_backup_name) || return 1 ;;
-    _before_rollback) backup_name=$(safety_backup_name) || return 1 ;;
+    "") backup_name=$(apply_backup_name) ;;
+    _before_rollback) backup_name=$(safety_backup_name) ;;
     *)
-      echo "ERROR: write_backup: unknown backup suffix '$suffix'" >&2
-      log_status "ERROR: write_backup: unknown backup suffix '$suffix'"
+      _backup_error "write_backup: unknown backup suffix '$suffix'"
       return 1
       ;;
-  esac
+  esac || {
+    _backup_error "Failed to write backup: cannot build its name"
+    return 1
+  }
 
-  mkdir -p "$BACKUP_DIR"
-  local backup_file
-  backup_file="$BACKUP_DIR/$backup_name"
-  local tmp_file="$backup_file.tmp"
-
-  if ! printf '%s\n' "$json_content" | jq . >"$tmp_file"; then
-    rm -f "$tmp_file"
-    echo "ERROR: Failed to write backup $backup_file" >&2
-    log_status "ERROR: Failed to write backup $backup_file"
+  if ! mkdir -p "$BACKUP_DIR"; then
+    _backup_error "Failed to create backup directory $BACKUP_DIR"
     return 1
   fi
-  mv "$tmp_file" "$backup_file"
+
+  # Fill a temp file first, then publish it, so a partial backup is never visible.
+  # "=rw" turns mktemp's 0600 back into the umask default.
+  local backup_file tmp_file=""
+  if ! tmp_file=$(mktemp "$BACKUP_DIR/.${backup_name}.XXXXXX") \
+    || ! printf '%s\n' "$json_content" | jq . >"$tmp_file" \
+    || ! chmod "=rw" "$tmp_file" \
+    || ! backup_file=$(publish_backup "$tmp_file" "$BACKUP_DIR" "$backup_name"); then
+    [[ -z "$tmp_file" ]] || rm -f "$tmp_file"
+    _backup_error "Failed to write backup $BACKUP_DIR/$backup_name"
+    return 1
+  fi
   echo "$backup_file"
 }
