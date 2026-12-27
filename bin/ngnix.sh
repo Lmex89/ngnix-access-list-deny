@@ -69,26 +69,35 @@ main() {
     exit 1
   fi
 
-  local DENY_RULES_FILE
-  DENY_RULES_FILE=$(mktemp) || {
+  local deny_rules_file valid_ips_file current_deny_file
+  deny_rules_file=$(mktemp) || {
+    echo "ERROR: Failed to create temporary file" >&2
+    log_status "ERROR: Failed to create temporary file"
+    exit 1
+  }
+  valid_ips_file=$(mktemp) || {
+    rm -f "$deny_rules_file"
+    echo "ERROR: Failed to create temporary file" >&2
+    log_status "ERROR: Failed to create temporary file"
+    exit 1
+  }
+  current_deny_file=$(mktemp) || {
+    rm -f "$deny_rules_file" "$valid_ips_file"
     echo "ERROR: Failed to create temporary file" >&2
     log_status "ERROR: Failed to create temporary file"
     exit 1
   }
   # shellcheck disable=SC2064
-  trap "rm -f '$DENY_RULES_FILE'" EXIT
+  trap "rm -f '$deny_rules_file' '$valid_ips_file' '$current_deny_file'" EXIT
+  printf '%s\n' "$CURRENT_DENY_IPS_JSON" >"$current_deny_file" || {
+    echo "ERROR: Failed to write temporary deny IP file" >&2
+    log_status "ERROR: Failed to write temporary deny IP file"
+    exit 1
+  }
 
   # Validate each Blocklist line at the trust boundary; malformed lines are
   # rejected loudly and never deleted from the Blocklist (ADR-0001).
-  local VALID_IPS_FILE
-  VALID_IPS_FILE=$(mktemp) || {
-    echo "ERROR: Failed to create temporary file" >&2
-    log_status "ERROR: Failed to create temporary file"
-    exit 1
-  }
-  # shellcheck disable=SC2064
-  trap "rm -f '$DENY_RULES_FILE' '$VALID_IPS_FILE'" EXIT
-  filter_valid_ips "$IP_FILE" "$VALID_IPS_FILE" || {
+  filter_valid_ips "$IP_FILE" "$valid_ips_file" || {
     echo "ERROR: Failed to read IP file at $IP_FILE" >&2
     log_status "ERROR: Failed to read IP file at $IP_FILE"
     exit 1
@@ -101,15 +110,16 @@ main() {
     done
   fi
 
-  # Build deny rules from validated IPs, excluding already-existing denies
-  jq -Rsc --argjson existing "$CURRENT_DENY_IPS_JSON" '
+  # Build deny rules from validated IPs, excluding already-existing denies.
+  # Pass existing denies via --slurpfile, not --argjson, to avoid the 128 KiB arg limit.
+  jq -Rsc --slurpfile existing "$current_deny_file" '
     split("\n")
     | map(select(length > 0))
-    | map(select(. as $ip | ($existing | index($ip) | not)))
+    | . - $existing[0]
     | map({directive:"deny", address:.})
-  ' "$VALID_IPS_FILE" >"$DENY_RULES_FILE" 2>&1 || {
+  ' "$valid_ips_file" >"$deny_rules_file" 2>&1 || {
     local jq_error
-    jq_error=$(cat "$DENY_RULES_FILE")
+    jq_error=$(cat "$deny_rules_file")
     echo "ERROR: Failed to process deny rules from $IP_FILE" >&2
     echo "DEBUG: CURRENT_DENY_IPS_JSON=$CURRENT_DENY_IPS_JSON" >&2
     echo "DEBUG: jq error: $jq_error" >&2
@@ -118,7 +128,7 @@ main() {
   }
 
   local DENY_RULES
-  DENY_RULES=$(cat "$DENY_RULES_FILE")
+  DENY_RULES=$(cat "$deny_rules_file")
 
   local NEW_DENY_COUNT
   NEW_DENY_COUNT=$(jq 'length' <<<"$DENY_RULES") || {

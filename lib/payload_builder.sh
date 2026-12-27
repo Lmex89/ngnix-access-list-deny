@@ -16,10 +16,12 @@
 build_access_list_payload() {
   local current="$1" new_denies="$2"
   local preserve_order="${3:-false}"
-  jq -n \
-    --argjson c "$current" \
-    --argjson d "$new_denies" \
+  # Stream JSON over stdin, not --argjson: Linux caps one argument at 128 KiB.
+  printf '%s\n%s\n' "$current" "$new_denies" | jq -s \
     --argjson preserve_order "$preserve_order" '
+  # A Backup holding several documents must not be read as extra Deny Rules.
+  if length != 2 then error("expected exactly one Access List document") else . end |
+  .[0] as $c | .[1] as $d |
   {
     name: $c.name,
     satisfy_any: $c.satisfy_any,
@@ -31,11 +33,10 @@ build_access_list_payload() {
     clients: (
       (($c.clients // []) | map({directive: .directive, address: .address}))
       + $d
-      | reduce .[] as $item ([];
-          if (map(.directive + "|" + .address) | index($item.directive + "|" + $item.address))
-          then .
-          else . + [$item]
-          end)
+      | reduce .[] as $item ({seen: {}, rules: []};
+          ($item.directive + "|" + $item.address) as $key
+          | if .seen[$key] then . else .seen[$key] = true | .rules += [$item] end)
+      | .rules
       | if $preserve_order then .
         else sort_by([(if .directive == "deny" then 0 else 1 end), .address])
         end

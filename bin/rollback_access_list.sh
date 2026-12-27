@@ -66,7 +66,11 @@ main() {
   BACKUP_CONTENT=$(cat "$BACKUP_FILE")
 
   local PAYLOAD
-  PAYLOAD=$(build_restore_payload "$BACKUP_CONTENT")
+  PAYLOAD=$(build_restore_payload "$BACKUP_CONTENT") || {
+    echo "ERROR: Failed to build restore payload from $BACKUP_FILE" >&2
+    log_status "ERROR: Failed to build restore payload from $BACKUP_FILE"
+    exit 1
+  }
 
   # --- Apply rollback ---
   put_access_list "$PAYLOAD" "restore" || exit 1
