@@ -318,6 +318,15 @@ class AccessListUpdateTest(FailurePathsMixin, unittest.TestCase):
         self.assertNotIn('"clients"', result.stdout)
         self.assertIn("Updated 1 IP(s)", result.stdout)
 
+    def test_apply_with_changes_backs_up_live_state_before_put(self):
+        # Issue #40 moved the Backup after plan building; a mutating Apply must
+        # still snapshot the pre-change live state that Rollback restores.
+        self.run_update("198.51.100.1\n")
+        self.assertEqual(len(self.updates), 1)
+        backups = list((self.directory / "access_list_backups").glob("access_list_2_*.json"))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(json.loads(backups[0].read_text()), self.current)
+
     def test_dry_run_does_not_update_access_list(self):
         self.run_update("198.51.100.1\n", "--dry-run")
         self.assertEqual(self.updates, [])
