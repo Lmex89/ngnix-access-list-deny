@@ -49,6 +49,13 @@ apply_backup_name() {
   printf '%s_%s.json' "$stem" "$stamp"
 }
 
+# Filename with a collision sequence suffix (used when a same-second backup
+# already exists).
+backup_name_with_seq() {
+  local base_name="$1" seq="$2"
+  printf '%s_%s.json' "${base_name%.json}" "$seq"
+}
+
 # Filename for a before_rollback safety backup stamped with the current time.
 safety_backup_name() {
   local stem tag stamp
@@ -63,9 +70,9 @@ safety_backup_name() {
 # ---------------------------------------------------------------------------
 
 # Pick the newest Apply backup by parsing the real YYYYMMDD_HHMMSS timestamp
-# from each filename and comparing as integers.  Safety backups never match
-# the Apply pattern, so they are excluded.  Names are unique per timestamp,
-# so there are no ties.
+# from each filename and comparing as integers (with optional _<seq> suffix
+# tie-breaking same-second backups).  Safety backups never match the Apply
+# pattern, so they are excluded.
 #
 # Files that look like backups for this access list but fit neither naming
 # pattern are reported on stderr and ignored.

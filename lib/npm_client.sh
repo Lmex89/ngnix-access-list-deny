@@ -160,7 +160,6 @@ write_backup() {
     return 1
   fi
   local backup_file
-  local base="${backup_name%.json}"
   local candidate="$BACKUP_DIR/$backup_name"
   local tmp_file
   if ! tmp_file=$(mktemp "$BACKUP_DIR/.${backup_name}.XXXXXX"); then
@@ -178,7 +177,7 @@ write_backup() {
 
   # Atomically claim a unique destination filename (noclobber) so two runs in
   # the same second never overwrite each other.
-  local seq=1
+  local seq=1 next_name
   while ! (
     set -C
     : >"$candidate"
@@ -189,7 +188,11 @@ write_backup() {
       log_status "ERROR: Failed to write backup $candidate"
       return 1
     fi
-    candidate="$BACKUP_DIR/${base}_${seq}.json"
+    next_name=$(backup_name_with_seq "$backup_name" "$seq") || {
+      rm -f "$tmp_file"
+      return 1
+    }
+    candidate="$BACKUP_DIR/$next_name"
     seq=$((seq + 1))
   done
   backup_file="$candidate"

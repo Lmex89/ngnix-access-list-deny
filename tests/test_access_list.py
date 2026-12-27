@@ -162,6 +162,8 @@ class FailurePathsMixin:
 
     def test_backup_jq_failure_fails_loudly_without_put(self):
         # authenticate/fetch use jq -n/-r/-e; only write_backup calls bare `jq .`.
+        backup_dir = self.directory / "access_list_backups"
+        before = set(backup_dir.iterdir()) if backup_dir.exists() else set()
         result = self._run_with_fake_cmd(
             "jq",
             'if [[ "$1" == "." && $# -eq 1 ]]; then return 1; fi\ncommand jq "$@"',
@@ -169,9 +171,8 @@ class FailurePathsMixin:
         self.assert_fails_loudly(result)
         self.assertIn("Failed to write backup", result.stderr)
         self.assertIn("Failed to write backup", self.status_log_text())
-        backup_dir = self.directory / "access_list_backups"
-        leftovers = list(backup_dir.glob("*.tmp")) if backup_dir.exists() else []
-        self.assertEqual(leftovers, [])
+        after = set(backup_dir.iterdir()) if backup_dir.exists() else set()
+        self.assertEqual(after - before, set())
 
     def test_backup_mv_failure_fails_loudly_without_put(self):
         backup_dir = self.directory / "access_list_backups"
@@ -976,6 +977,18 @@ class ScrapeTest(unittest.TestCase):
         ip_file = self.directory / "client_ips.txt"
         ips = ip_file.read_text() if ip_file.exists() else ""
         self.assertNotIn("192.0.2.99", ips)
+
+    def test_unreadable_input_file_fails_without_claiming_no_ips(self):
+        if os.geteuid() == 0:
+            self.skipTest("chmod 0000 does not block reads as root")
+        fixture = self.directory / "fixture.log"
+        fixture.write_text("[Client 203.0.113.5] denied\n")
+        fixture.chmod(0o000)
+        self.addCleanup(lambda: fixture.chmod(0o644) if fixture.exists() else None)
+        result = self.run_scrape(str(fixture))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Failed to read log file", result.stderr)
+        self.assertNotIn("No valid client IPs found", result.stderr)
 
 
 class ConfigLoaderTest(unittest.TestCase):

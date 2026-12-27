@@ -106,7 +106,7 @@ main() {
     fetch_adapter=fetch_from_file
   else
     init_env "$REPO_ROOT" DOCKER_CONTAINER_NAME DOCKER_CONTAINER_LOG FILTER_PATTERN LINES_TO_READ
-    if ! [[ "$LINES_TO_READ" =~ ^[0-9]+$ ]] || ((10#$LINES_TO_READ <= 0)); then
+    if ! [[ "$LINES_TO_READ" =~ ^0*[1-9][0-9]*$ ]]; then
       echo "Error: LINES_TO_READ must be a positive integer, got '$LINES_TO_READ'" >&2
       exit 1
     fi
@@ -119,11 +119,22 @@ main() {
     touch "$IP_FILE"
   fi
 
-  mapfile -t raw_ips < <(
-    grep -oE '\[Client [0-9]{1,3}(\.[0-9]{1,3}){3}\]' "$input_file" \
-      | sed -E 's/^\[Client (.*)\]$/\1/' \
-      | sort -u
-  )
+  local grep_matches grep_exit=0
+  grep_matches=$(grep -oE '\[Client [0-9]{1,3}(\.[0-9]{1,3}){3}\]' "$input_file") || grep_exit=$?
+  # grep exit 1 = no matches (empty input); anything above 1 is a read failure.
+  if [[ $grep_exit -gt 1 ]]; then
+    echo "Error: Failed to read log file: $input_file" >&2
+    exit 1
+  fi
+
+  local raw_ips=()
+  if [[ -n "$grep_matches" ]]; then
+    mapfile -t raw_ips < <(
+      printf '%s\n' "$grep_matches" \
+        | sed -E 's/^\[Client (.*)\]$/\1/' \
+        | sort -u
+    )
+  fi
 
   # Sanitize: reject any value that is not a valid IPv4 address.
   local extracted_ips=()
