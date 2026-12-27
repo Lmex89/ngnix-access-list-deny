@@ -58,6 +58,8 @@ build_restore_payload() {
 # "Differs" compares the resulting rules and their order with the live ones
 # (spec #35): reordering or a missing Allow-all Rule count as changes even
 # with zero new Deny Rules, so a count-based skip test is not safe here.
+# Only clients are compared: items are copied verbatim from the live state
+# (passwords are blanked at write time), so they cannot differ within a run.
 # Usage: payload_differs_from_live '<current_json>' '<payload_json>'
 # Echoes "true" or "false"; fails on invalid JSON input.
 payload_differs_from_live() {

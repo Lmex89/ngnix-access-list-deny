@@ -210,7 +210,7 @@ class AccessListUpdateTest(FailurePathsMixin, unittest.TestCase):
 
     def run_update(self, ips, *args):
         (self.directory / "client_ips.txt").write_text(ips)
-        subprocess.run(
+        return subprocess.run(
             ["bash", str(self.directory / "bin" / "ngnix.sh"), *args],
             check=True, capture_output=True, text=True, timeout=10,
         )
@@ -364,12 +364,7 @@ class AccessListUpdateTest(FailurePathsMixin, unittest.TestCase):
             {"directive": "allow", "address": "all"},
             {"directive": "deny", "address": "203.0.113.7"},
         ]
-        (self.directory / "client_ips.txt").write_text("203.0.113.7\n")
-        result = subprocess.run(
-            ["bash", str(self.directory / "bin" / "ngnix.sh"), "--dry-run"],
-            capture_output=True, text=True, timeout=10,
-        )
-        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        result = self.run_update("203.0.113.7\n", "--dry-run")
         self.assertEqual(self.updates, [])
         self.assertIn("Access list would change: yes", result.stderr)
         self.assertIn("New deny rules to add: 0", result.stderr)
@@ -383,12 +378,7 @@ class AccessListUpdateTest(FailurePathsMixin, unittest.TestCase):
             {"directive": "deny", "address": "203.0.113.7"},
             {"directive": "allow", "address": "all"},
         ]
-        (self.directory / "client_ips.txt").write_text("203.0.113.7\n")
-        result = subprocess.run(
-            ["bash", str(self.directory / "bin" / "ngnix.sh"), "--dry-run"],
-            capture_output=True, text=True, timeout=10,
-        )
-        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        result = self.run_update("203.0.113.7\n", "--dry-run")
         self.assertEqual(self.updates, [])
         self.assertIn("Access list would change: no", result.stderr)
         backups = list((self.directory / "access_list_backups").glob("access_list_2_*.json"))

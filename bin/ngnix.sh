@@ -26,6 +26,7 @@ STATUS_LOG="$REPO_ROOT/pipeline_status.log"
 # ---------------------------------------------------------------------------
 main() {
   local dry_run=false
+  local BACKUP_FILE
   if [[ "${1:-}" == "--dry-run" ]]; then
     dry_run=true
   elif [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
