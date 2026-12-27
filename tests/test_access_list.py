@@ -434,6 +434,31 @@ class AccessListUpdateTest(FailurePathsMixin, unittest.TestCase):
         self.assertIn("Failed to create marker", result.stderr)
         self.assertIn("Failed to create marker", self.status_log_text())
 
+    def test_apply_rejects_unexpected_live_response_shapes(self):
+        bad_responses = [
+            ("empty object", {}),
+            ("unrelated object", {"error": "unexpected", "data": []}),
+            ("wrong items type", {"name": "block-up", "satisfy_any": True, "pass_auth": True, "items": "bad", "clients": []}),
+            ("empty item username", {"name": "block-up", "satisfy_any": True, "pass_auth": True, "items": [{"username": ""}], "clients": []}),
+            ("wrong clients type", {"name": "block-up", "satisfy_any": True, "pass_auth": True, "items": [], "clients": "bad"}),
+            ("client missing address", {"name": "block-up", "satisfy_any": True, "pass_auth": True, "items": [], "clients": [{"directive": "deny"}]}),
+            ("top-level array", []),
+        ]
+        backup_dir = self.directory / "access_list_backups"
+        status_log = self.directory / "pipeline_status.log"
+        for label, payload in bad_responses:
+            with self.subTest(label=label):
+                if status_log.exists():
+                    status_log.unlink()
+                self.current = payload
+                result = self.run_script()
+                self.assert_fails_loudly(result)
+                self.assertTrue(self.status_log_text().strip(), msg=f"empty status log for {label}")
+                if payload != []:
+                    self.assertIn("not a valid Access List", result.stderr)
+                    self.assertIn("not a valid Access List", self.status_log_text())
+                self.assertEqual(list(backup_dir.glob("*.json")) if backup_dir.exists() else [], [])
+
     def test_dry_run_handles_payload_larger_than_one_argument(self):
         # Linux caps a single command argument at 128 KiB.
         ips = "".join(f"10.0.{i // 250}.{i % 250 + 1}\n" for i in range(1900))
@@ -719,6 +744,39 @@ class RollbackTest(FailurePathsMixin, unittest.TestCase):
         self.assert_fails_loudly(result)
         self.assertIn("exactly one Access List document", result.stderr)
         self.assertIn("Failed to build restore payload", self.status_log_text())
+
+    def test_rollback_rejects_non_access_list_backups(self):
+        bad_backups = [
+            ("empty object", {}),
+            ("top-level array", []),
+            ("unrelated object", {"error": "not found", "status": 404}),
+            ("wrong clients type", {"name": "block-up", "satisfy_any": True, "pass_auth": True, "items": [], "clients": "not-a-list"}),
+            ("invalid client directive", {"name": "block-up", "satisfy_any": True, "pass_auth": True, "items": [], "clients": [{"directive": "drop", "address": "10.0.0.1"}]}),
+            ("item missing username", {"name": "block-up", "satisfy_any": True, "pass_auth": True, "items": [{}], "clients": []}),
+            ("empty item username", {"name": "block-up", "satisfy_any": True, "pass_auth": True, "items": [{"username": ""}], "clients": []}),
+        ]
+        backup_dir = self.directory / "access_list_backups"
+        backup_file = backup_dir / "access_list_2_20260101_120000.json"
+        status_log = self.directory / "pipeline_status.log"
+        for label, payload in bad_backups:
+            with self.subTest(label=label):
+                if status_log.exists():
+                    status_log.unlink()
+                backup_file.write_text(json.dumps(payload) + "\n")
+                result = self.run_script()
+                self.assert_fails_loudly(result)
+                self.assertIn("not a valid Access List", result.stderr)
+                self.assertIn("not a valid Access List", self.status_log_text())
+                self.assertEqual(list(backup_dir.glob("access_list_2_before_rollback_*.json")), [])
+
+    def test_rollback_rejects_unexpected_live_response_shape(self):
+        backup_dir = self.directory / "access_list_backups"
+        self.current = {}
+        result = self.run_script()
+        self.assert_fails_loudly(result)
+        self.assertIn("not a valid Access List", result.stderr)
+        self.assertIn("not a valid Access List", self.status_log_text())
+        self.assertEqual(list(backup_dir.glob("access_list_2_before_rollback_*.json")), [])
 
     def test_rollback_writes_safety_backup_and_status_record(self):
         result = self.run_rollback()

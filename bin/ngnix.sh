@@ -42,6 +42,9 @@ main() {
   # --- Fetch current access list ---
   CURRENT=$(fetch_access_list)
 
+  # --- Validate live access list shape before planning or writing ---
+  require_valid_access_list "Invalid access list response from API" <<<"$CURRENT" || exit 1
+
   # --- Extract currently denied IPs ---
   local CURRENT_DENY_IPS_JSON
   CURRENT_DENY_IPS_JSON=$(jq -c '
@@ -139,7 +142,11 @@ main() {
 
   # --- Build payload through the single payload module ---
   local PAYLOAD
-  PAYLOAD=$(build_access_list_payload "$CURRENT" "$DENY_RULES")
+  PAYLOAD=$(build_access_list_payload "$CURRENT" "$DENY_RULES" false true) || {
+    echo "ERROR: Failed to build access list payload" >&2
+    log_status "ERROR: Failed to build access list payload"
+    exit 1
+  }
 
   # --- The payload module answers whether the plan differs from live ---
   local plan_differs
