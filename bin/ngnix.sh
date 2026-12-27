@@ -140,7 +140,12 @@ main() {
   # --- Dry-run: back up, show what would change and stop ---
   if $dry_run; then
     BACKUP_FILE=$(write_backup "$CURRENT")
+    local would_change="no"
+    if [[ "$PLANNED_CHANGES" == "true" ]]; then
+      would_change="yes"
+    fi
     echo "=== DRY RUN — no changes will be applied ===" >&2
+    echo "Access list would change: $would_change" >&2
     echo "New deny rules to add: $NEW_DENY_COUNT" >&2
     if [[ "$NEW_DENY_COUNT" -gt 0 ]]; then
       echo "" >&2
@@ -149,7 +154,7 @@ main() {
     fi
     echo "=== END DRY RUN ===" >&2
     jq . <<<"$PAYLOAD"
-    log_status "DRY-RUN: $NEW_DENY_COUNT new deny rule(s) would be added"
+    log_status "DRY-RUN: access list would change ($would_change); $NEW_DENY_COUNT new deny rule(s) would be added"
     exit 0
   fi
 

@@ -348,6 +348,43 @@ class AccessListUpdateTest(FailurePathsMixin, unittest.TestCase):
         self.assertEqual(len(self.updates), 1)
         self.assertEqual(self.updates[0], payload)
 
+    def test_dry_run_reports_changes_for_reorder_only_plan(self):
+        # Issue #40: a reorder-only plan has 0 new deny rules but still changes
+        # the list; the Dry Run report must not rely on the deny count alone.
+        self.current["clients"] = [
+            {"directive": "allow", "address": "all"},
+            {"directive": "deny", "address": "203.0.113.7"},
+        ]
+        (self.directory / "client_ips.txt").write_text("203.0.113.7\n")
+        result = subprocess.run(
+            ["bash", str(self.directory / "bin" / "ngnix.sh"), "--dry-run"],
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertEqual(self.updates, [])
+        self.assertIn("Access list would change: yes", result.stderr)
+        self.assertIn("New deny rules to add: 0", result.stderr)
+        backups = list((self.directory / "access_list_backups").glob("access_list_2_*.json"))
+        self.assertEqual(len(backups), 1)
+
+    def test_dry_run_reports_no_change_when_plan_matches_live(self):
+        # Issue #40: Dry Run is not side-effect free — it still takes a Backup
+        # and reports that nothing would change.
+        self.current["clients"] = [
+            {"directive": "deny", "address": "203.0.113.7"},
+            {"directive": "allow", "address": "all"},
+        ]
+        (self.directory / "client_ips.txt").write_text("203.0.113.7\n")
+        result = subprocess.run(
+            ["bash", str(self.directory / "bin" / "ngnix.sh"), "--dry-run"],
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertEqual(self.updates, [])
+        self.assertIn("Access list would change: no", result.stderr)
+        backups = list((self.directory / "access_list_backups").glob("access_list_2_*.json"))
+        self.assertEqual(len(backups), 1)
+
     # --- Ticket #13: Apply validates Blocklist at trust boundary ---
 
     def run_apply_with_blocklist(self, content):
