@@ -148,41 +148,33 @@ class FailurePathsMixin:
         hook.write_text(f"{cmd}() {{\n{script_body}\n}}\n")
         return self.run_script(env_extra={"BASH_ENV": str(hook)})
 
-    def test_backup_mkdir_failure_fails_loudly_without_put(self):
-        backup_path = self.directory / "access_list_backups"
-        if backup_path.exists():
-            shutil.rmtree(backup_path)
-        backup_path.write_text("not a directory")
-        result = self.run_script()
+    def assert_backup_step_failure(self, command, body, message="Failed to write backup"):
+        """A failing Backup step aborts, is logged, leaves no files and sends no PUT."""
+        backup_dir = self.directory / "access_list_backups"
+        before = set(backup_dir.iterdir()) if backup_dir.exists() else set()
+        result = self._run_with_fake_cmd(command, body)
         self.assert_fails_loudly(result)
-        self.assertTrue(
-            "Failed to" in result.stderr or "Backup directory not found" in result.stderr,
-            msg=result.stderr,
-        )
+        self.assertIn(message, result.stderr)
+        self.assertIn(message, self.status_log_text())
+        after = set(backup_dir.iterdir()) if backup_dir.exists() else set()
+        self.assertEqual(after - before, set())
+
+    def test_backup_mkdir_failure_fails_loudly_without_put(self):
+        self.assert_backup_step_failure("mkdir", "return 1", "Failed to create backup directory")
 
     def test_backup_jq_failure_fails_loudly_without_put(self):
         # authenticate/fetch use jq -n/-r/-e; only write_backup calls bare `jq .`.
-        backup_dir = self.directory / "access_list_backups"
-        before = set(backup_dir.iterdir()) if backup_dir.exists() else set()
-        result = self._run_with_fake_cmd(
-            "jq",
-            'if [[ "$1" == "." && $# -eq 1 ]]; then return 1; fi\ncommand jq "$@"',
+        self.assert_backup_step_failure(
+            "jq", 'if [[ "$1" == "." && $# -eq 1 ]]; then return 1; fi\ncommand jq "$@"'
         )
-        self.assert_fails_loudly(result)
-        self.assertIn("Failed to write backup", result.stderr)
-        self.assertIn("Failed to write backup", self.status_log_text())
-        after = set(backup_dir.iterdir()) if backup_dir.exists() else set()
-        self.assertEqual(after - before, set())
 
-    def test_backup_mv_failure_fails_loudly_without_put(self):
-        backup_dir = self.directory / "access_list_backups"
-        before = set(backup_dir.iterdir()) if backup_dir.exists() else set()
-        result = self._run_with_fake_cmd("mv", "return 1")
-        self.assert_fails_loudly(result)
-        self.assertIn("Failed to write backup", result.stderr)
-        self.assertIn("Failed to write backup", self.status_log_text())
-        after = set(backup_dir.iterdir()) if backup_dir.exists() else set()
-        self.assertEqual(after - before, set())
+    def test_backup_publish_failure_fails_loudly_without_put(self):
+        self.assert_backup_step_failure("ln", "return 1")
+
+    def test_backup_timestamp_failure_fails_loudly_without_put(self):
+        self.assert_backup_step_failure(
+            "date", 'if [[ "$1" == "+%Y%m%d_%H%M%S" ]]; then return 1; fi\ncommand date "$@"'
+        )
 
 
 class AccessListUpdateTest(FailurePathsMixin, unittest.TestCase):
@@ -947,36 +939,39 @@ class ScrapeTest(unittest.TestCase):
         self.assertIn("Failed to write", result.stderr)
         self.assertNotIn("No valid client IPs found", result.stderr)
 
-    def test_output_file_write_failure_fails_without_rescanning_stale_logs(self):
+    def assert_stale_logs_not_rescanned(self, docker_exec_body):
         if os.geteuid() == 0:
             self.skipTest("chmod 0444 does not block writes as root")
         stale = self.directory / "logs.txt"
         stale.write_text("[Client 192.0.2.99] stale\n")
         stale.chmod(0o444)
         self.addCleanup(lambda: stale.chmod(0o644) if stale.exists() else None)
-        result = self.run_scrape_with_fake_docker(
-            self.RUNNING,
-            "echo '[Client 10.0.0.1] denied'; exit 0",
-        )
+        result = self.run_scrape_with_fake_docker(self.RUNNING, docker_exec_body)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Failed to write", result.stderr)
         ip_file = self.directory / "client_ips.txt"
         ips = ip_file.read_text() if ip_file.exists() else ""
         self.assertNotIn("192.0.2.99", ips)
 
+    def test_output_file_write_failure_fails_without_rescanning_stale_logs(self):
+        self.assert_stale_logs_not_rescanned("echo '[Client 10.0.0.1] denied'; exit 0")
+
     def test_output_file_write_failure_on_zero_matches_fails_without_rescanning_stale_logs(self):
-        if os.geteuid() == 0:
-            self.skipTest("chmod 0444 does not block writes as root")
-        stale = self.directory / "logs.txt"
-        stale.write_text("[Client 192.0.2.99] stale\n")
-        stale.chmod(0o444)
-        self.addCleanup(lambda: stale.chmod(0o644) if stale.exists() else None)
-        result = self.run_scrape_with_fake_docker(self.RUNNING, "exit 1")
+        self.assert_stale_logs_not_rescanned("exit 1")
+
+    def test_ip_extraction_failure_fails_without_claiming_no_ips(self):
+        fixture = self.directory / "fixture.log"
+        fixture.write_text("[Client 203.0.113.5] denied\n")
+        hook = self.directory / "hook.sh"
+        hook.write_text("sort() { return 2; }\n")
+        result = subprocess.run(
+            ["bash", str(self.directory / "bin" / "logs_reader_access_list.sh"), str(fixture)],
+            capture_output=True, text=True, timeout=20,
+            env={**os.environ, "BASH_ENV": str(hook)},
+        )
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("Failed to write", result.stderr)
-        ip_file = self.directory / "client_ips.txt"
-        ips = ip_file.read_text() if ip_file.exists() else ""
-        self.assertNotIn("192.0.2.99", ips)
+        self.assertIn("Failed to extract", result.stderr)
+        self.assertNotIn("No valid client IPs found", result.stderr)
 
     def test_unreadable_input_file_fails_without_claiming_no_ips(self):
         if os.geteuid() == 0:
@@ -1259,6 +1254,10 @@ source '{REPO_ROOT}/lib/npm_client.sh'
         self.assertNotEqual(paths[0], paths[1])
         self.assertEqual(json.loads(paths[0].read_text()), {"run": 1})
         self.assertEqual(json.loads(paths[1].read_text()), {"run": 2})
+
+    def test_backup_permissions_follow_umask(self):
+        result = self.bash("2", 'umask 022; f=$(write_backup "{}"); stat -c %a "$f"')
+        self.assertEqual(result.stdout.strip(), "644", msg=result.stderr)
 
     def test_select_newest_handles_same_second_suffix_and_ignores_suffixed_safety(self):
         for name in (

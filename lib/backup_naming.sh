@@ -7,6 +7,7 @@
 # Naming scheme (BACKUP_DIR / ACCESS_LIST_ID are caller-provided globals):
 #   Apply backup:   access_list_${ACCESS_LIST_ID}_YYYYMMDD_HHMMSS.json
 #   Safety backup:  access_list_${ACCESS_LIST_ID}_before_rollback_YYYYMMDD_HHMMSS.json
+#   Either may end in _<seq> (before .json) when the same second is already taken.
 #
 # Caller contract (globals read by this module):
 #   ACCESS_LIST_ID  — from .env
@@ -45,15 +46,8 @@ _backup_timestamp() {
 apply_backup_name() {
   local stem stamp
   stem=$(_backup_stem) || return 1
-  stamp=$(_backup_timestamp)
+  stamp=$(_backup_timestamp) || return 1
   printf '%s_%s.json' "$stem" "$stamp"
-}
-
-# Filename with a collision sequence suffix (used when a same-second backup
-# already exists).
-backup_name_with_seq() {
-  local base_name="$1" seq="$2"
-  printf '%s_%s.json' "${base_name%.json}" "$seq"
 }
 
 # Filename for a before_rollback safety backup stamped with the current time.
@@ -61,8 +55,28 @@ safety_backup_name() {
   local stem tag stamp
   stem=$(_backup_stem) || return 1
   tag=$(_backup_safety_tag)
-  stamp=$(_backup_timestamp)
+  stamp=$(_backup_timestamp) || return 1
   printf '%s_%s_%s.json' "$stem" "$tag" "$stamp"
+}
+
+# ---------------------------------------------------------------------------
+# Publication
+# ---------------------------------------------------------------------------
+
+# Move a finished temp file to <dir>/<base_name>, adding _<seq> while the name
+# is taken, and print the final path. ln never overwrites and the file appears
+# with its content complete.
+# shortcut: needs hard links; revisit if BACKUP_DIR moves to a filesystem without.
+publish_backup() {
+  local tmp_file="$1" dir="$2" base_name="$3"
+  local candidate="$dir/$base_name" seq=1
+  until ln -T "$tmp_file" "$candidate" 2>/dev/null; do
+    [[ -e "$candidate" ]] || return 1
+    candidate="$dir/${base_name%.json}_$seq.json"
+    seq=$((seq + 1))
+  done
+  rm -f "$tmp_file"
+  printf '%s\n' "$candidate"
 }
 
 # ---------------------------------------------------------------------------

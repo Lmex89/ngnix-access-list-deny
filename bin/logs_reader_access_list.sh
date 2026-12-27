@@ -63,17 +63,11 @@ fetch_from_docker() {
     return 1
   fi
 
-  if [[ -n "$grep_output" ]]; then
-    if ! printf '%s\n' "$grep_output" | tail -n "${LINES_TO_READ}" >"$OUTPUT_FILE"; then
-      echo "Error: Failed to write logs to $OUTPUT_FILE" >&2
-      return 1
-    fi
-  else
-    if ! : >"$OUTPUT_FILE"; then
-      echo "Error: Failed to write logs to $OUTPUT_FILE" >&2
-      return 1
-    fi
-  fi
+  # "||", not "if !": bash does not negate a failed redirection on a { } group.
+  { [[ -z "$grep_output" ]] || printf '%s\n' "$grep_output" | tail -n "${LINES_TO_READ}"; } >"$OUTPUT_FILE" || {
+    echo "Error: Failed to write logs to $OUTPUT_FILE" >&2
+    return 1
+  }
   echo "$OUTPUT_FILE"
 }
 
@@ -108,7 +102,7 @@ main() {
     init_env "$REPO_ROOT" DOCKER_CONTAINER_NAME DOCKER_CONTAINER_LOG FILTER_PATTERN LINES_TO_READ
     if ! [[ "$LINES_TO_READ" =~ ^0*[1-9][0-9]*$ ]]; then
       echo "Error: LINES_TO_READ must be a positive integer, got '$LINES_TO_READ'" >&2
-      exit 1
+      return 1
     fi
     fetch_adapter=fetch_from_docker
   fi
@@ -124,16 +118,18 @@ main() {
   # grep exit 1 = no matches (empty input); anything above 1 is a read failure.
   if [[ $grep_exit -gt 1 ]]; then
     echo "Error: Failed to read log file: $input_file" >&2
-    exit 1
+    return 1
   fi
 
   local raw_ips=()
   if [[ -n "$grep_matches" ]]; then
-    mapfile -t raw_ips < <(
-      printf '%s\n' "$grep_matches" \
-        | sed -E 's/^\[Client (.*)\]$/\1/' \
-        | sort -u
-    )
+    # A checked assignment: process substitution would discard the exit status.
+    local unique_ips
+    unique_ips=$(printf '%s\n' "$grep_matches" | sed -E 's/^\[Client (.*)\]$/\1/' | sort -u) || {
+      echo "Error: Failed to extract client IPs from $input_file" >&2
+      return 1
+    }
+    mapfile -t raw_ips <<<"$unique_ips"
   fi
 
   # Sanitize: reject any value that is not a valid IPv4 address.
