@@ -26,6 +26,8 @@ STATUS_LOG="$REPO_ROOT/pipeline_status.log"
 # ---------------------------------------------------------------------------
 main() {
   local dry_run=false
+  local backup_file
+  local pending_marker="$REPO_ROOT/.apply_pending_${ACCESS_LIST_ID}"
   if [[ "${1:-}" == "--dry-run" ]]; then
     dry_run=true
   elif [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
@@ -40,9 +42,6 @@ main() {
   # --- Fetch current access list ---
   CURRENT=$(fetch_access_list)
 
-  # --- Backup current state ---
-  BACKUP_FILE=$(write_backup "$CURRENT")
-
   # --- Extract currently denied IPs ---
   local CURRENT_DENY_IPS_JSON
   CURRENT_DENY_IPS_JSON=$(jq -c '
@@ -56,7 +55,7 @@ main() {
   }
 
   # Validate that CURRENT_DENY_IPS_JSON is valid JSON
-  if ! jq . <<<"$CURRENT_DENY_IPS_JSON" >/dev/null 2>&1; then
+  if ! jq empty <<<"$CURRENT_DENY_IPS_JSON" >/dev/null 2>&1; then
     echo "ERROR: Extracted deny IPs are not valid JSON" >&2
     echo "DEBUG: CURRENT_DENY_IPS_JSON=$CURRENT_DENY_IPS_JSON" >&2
     log_status "ERROR: Extracted deny IPs are not valid JSON"
@@ -132,9 +131,31 @@ main() {
   local PAYLOAD
   PAYLOAD=$(build_access_list_payload "$CURRENT" "$DENY_RULES")
 
+  # --- The payload module answers whether the plan differs from live ---
+  local plan_differs
+  plan_differs=$(payload_differs_from_live "$CURRENT" "$PAYLOAD") || {
+    echo "ERROR: Failed to compare planned payload with live access list" >&2
+    log_status "ERROR: Failed to compare planned payload with live access list"
+    exit 1
+  }
+
+  # --- No-op: plan equals live state, nothing unfinished; no Backup, no PUT ---
+  if ! $dry_run && [[ "$plan_differs" != "true" && ! -e "$pending_marker" ]]; then
+    log_status "INFO: No changes; access list $ACCESS_LIST_ID already matches the plan"
+    echo "No changes: access list $ACCESS_LIST_ID already matches the plan"
+    exit 0
+  fi
+
+  # --- Backup current state (before any PUT; Dry Run always takes one) ---
+  backup_file=$(write_backup "$CURRENT")
+
   # --- Dry-run: show what would change and stop ---
   if $dry_run; then
     echo "=== DRY RUN — no changes will be applied ===" >&2
+    echo "Access list would change: $plan_differs" >&2
+    if [[ -e "$pending_marker" ]]; then
+      echo "Unfinished update pending: the next Apply will re-send it" >&2
+    fi
     echo "New deny rules to add: $NEW_DENY_COUNT" >&2
     if [[ "$NEW_DENY_COUNT" -gt 0 ]]; then
       echo "" >&2
@@ -143,14 +164,26 @@ main() {
     fi
     echo "=== END DRY RUN ===" >&2
     jq . <<<"$PAYLOAD"
-    log_status "DRY-RUN: $NEW_DENY_COUNT new deny rule(s) would be added"
+    log_status "DRY-RUN: access list would change ($plan_differs); $NEW_DENY_COUNT new deny rule(s) would be added"
     exit 0
   fi
 
   # --- Apply update ---
+  # NPM saves rules before reloading nginx, so a failed PUT can look applied on
+  # the next GET; the marker forces a re-send until one PUT succeeds.
+  if [[ -e "$pending_marker" ]]; then
+    log_status "INFO: Retrying unfinished update of access list $ACCESS_LIST_ID"
+  fi
+  : >"$pending_marker" || {
+    echo "ERROR: Failed to create marker $pending_marker" >&2
+    log_status "ERROR: Failed to create marker $pending_marker"
+    exit 1
+  }
   put_access_list "$PAYLOAD" "update" || exit 1
-
-  echo "$BODY" | jq .
+  rm -f "$pending_marker" || {
+    echo "WARNING: Failed to remove marker $pending_marker" >&2
+    log_status "WARNING: Failed to remove marker $pending_marker"
+  }
 
   if [[ "$NEW_DENY_COUNT" -eq 0 ]]; then
     log_status "INFO: No IPs were updated in access list $ACCESS_LIST_ID"
@@ -160,7 +193,7 @@ main() {
     echo "Updated $NEW_DENY_COUNT IP(s) in access list $ACCESS_LIST_ID"
   fi
 
-  echo "Backup saved to $BACKUP_FILE"
+  echo "Backup saved to $backup_file"
 }
 
 main "$@"

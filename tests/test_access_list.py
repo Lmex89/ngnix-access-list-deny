@@ -58,6 +58,8 @@ def make_npm_handler(state):
         def do_PUT(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             if state.put_status != 200:
+                if state.put_saves_on_error:
+                    state.current = body
                 self.respond_status(state.put_status, {"error": "boom"})
                 return
             state.updates.append(body)
@@ -71,6 +73,7 @@ def start_mock_npm(test_case):
     test_case.auth_status = 200
     test_case.get_status = 200
     test_case.put_status = 200
+    test_case.put_saves_on_error = False
     test_case.delay = 0
     server = ThreadingHTTPServer(("127.0.0.1", 0), make_npm_handler(test_case))
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -210,7 +213,7 @@ class AccessListUpdateTest(FailurePathsMixin, unittest.TestCase):
 
     def run_update(self, ips, *args):
         (self.directory / "client_ips.txt").write_text(ips)
-        subprocess.run(
+        return subprocess.run(
             ["bash", str(self.directory / "bin" / "ngnix.sh"), *args],
             check=True, capture_output=True, text=True, timeout=10,
         )
@@ -294,6 +297,43 @@ class AccessListUpdateTest(FailurePathsMixin, unittest.TestCase):
         self.run_update("198.51.100.1\n")
         self.assertIn("Updated 1 IP(s)", self.status_log_text())
 
+    def set_live_in_sync(self):
+        """Live state already equals the plan for Blocklist "203.0.113.7"."""
+        self.current["clients"] = [
+            {"directive": "deny", "address": "203.0.113.7"},
+            {"directive": "allow", "address": "all"},
+        ]
+
+    def assert_backup_count(self, count):
+        backups = list((self.directory / "access_list_backups").glob("access_list_2_*.json"))
+        self.assertEqual(len(backups), count)
+        return backups
+
+    def test_apply_without_changes_sends_no_put_and_creates_no_backup(self):
+        # Issue #40: planned payload equal to the live Access List (same rules,
+        # same order, Allow-all Rule present) -> no PUT, no Backup, no-op reported.
+        self.set_live_in_sync()
+        self.run_update("203.0.113.7\n")
+        self.assertEqual(self.updates, [])
+        self.assert_backup_count(0)
+        self.assertIn("No changes", self.status_log_text())
+
+    def test_normal_apply_does_not_print_full_json(self):
+        # Issue #40: normal runs stay short for the cron log; the full JSON
+        # preview belongs to Dry Run only.
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertNotIn('"clients"', result.stdout)
+        self.assertIn("Updated 1 IP(s)", result.stdout)
+
+    def test_apply_with_changes_backs_up_live_state_before_put(self):
+        # Issue #40 moved the Backup after plan building; a mutating Apply must
+        # still snapshot the pre-change live state that Rollback restores.
+        self.run_update("198.51.100.1\n")
+        self.assertEqual(len(self.updates), 1)
+        backups = self.assert_backup_count(1)
+        self.assertEqual(json.loads(backups[0].read_text()), self.current)
+
     def test_dry_run_does_not_update_access_list(self):
         self.run_update("198.51.100.1\n", "--dry-run")
         self.assertEqual(self.updates, [])
@@ -323,6 +363,66 @@ class AccessListUpdateTest(FailurePathsMixin, unittest.TestCase):
         )
         self.assertEqual(len(self.updates), 1)
         self.assertEqual(self.updates[0], payload)
+
+    def test_dry_run_reports_changes_for_reorder_only_plan(self):
+        # Issue #40: a reorder-only plan has 0 new deny rules but still changes
+        # the list; the Dry Run report must not rely on the deny count alone.
+        self.current["clients"] = [
+            {"directive": "allow", "address": "all"},
+            {"directive": "deny", "address": "203.0.113.7"},
+        ]
+        result = self.run_update("203.0.113.7\n", "--dry-run")
+        self.assertEqual(self.updates, [])
+        self.assertIn("Access list would change: true", result.stderr)
+        self.assertIn("New deny rules to add: 0", result.stderr)
+        self.assert_backup_count(1)
+
+    def test_dry_run_reports_no_change_when_plan_matches_live(self):
+        # Issue #40: Dry Run is not side-effect free — it still takes a Backup
+        # and reports that nothing would change.
+        self.set_live_in_sync()
+        result = self.run_update("203.0.113.7\n", "--dry-run")
+        self.assertEqual(self.updates, [])
+        self.assertIn("Access list would change: false", result.stderr)
+        self.assert_backup_count(1)
+
+    def test_half_failed_put_is_resent_until_it_succeeds(self):
+        # NPM can save the rules and still answer an error (nginx reload failed).
+        marker = self.directory / ".apply_pending_2"
+        self.put_status, self.put_saves_on_error = 500, True
+        self.assertNotEqual(self.run_script().returncode, 0)
+        self.assertTrue(marker.exists())
+
+        preview = self.run_update("198.51.100.1\n", "--dry-run")
+        self.assertIn("next Apply will re-send", preview.stderr)
+        self.assertTrue(marker.exists())
+        self.assertEqual(self.updates, [])
+
+        self.put_status = 200
+        retry = self.run_script()
+        self.assertEqual(retry.returncode, 0, msg=retry.stderr)
+        self.assertEqual(len(self.updates), 1)
+        self.assertFalse(marker.exists())
+        self.assertIn("Retrying unfinished update", self.status_log_text())
+
+        third = self.run_script()
+        self.assertEqual(third.returncode, 0, msg=third.stderr)
+        self.assertIn("No changes", third.stdout)
+        self.assertEqual(len(self.updates), 1)
+
+    def test_uncreatable_marker_fails_loudly_without_put(self):
+        (self.directory / ".apply_pending_2").mkdir()
+        result = self.run_script()
+        self.assert_fails_loudly(result)
+        self.assertIn("Failed to create marker", result.stderr)
+        self.assertIn("Failed to create marker", self.status_log_text())
+
+    def test_dry_run_handles_payload_larger_than_one_argument(self):
+        # Linux caps a single command argument at 128 KiB.
+        ips = "".join(f"10.0.{i // 250}.{i % 250 + 1}\n" for i in range(1900))
+        result = self.run_update(ips, "--dry-run")
+        self.assertGreater(len(result.stdout), 128 * 1024)
+        self.assertIn("Access list would change: true", result.stderr)
 
     # --- Ticket #13: Apply validates Blocklist at trust boundary ---
 
