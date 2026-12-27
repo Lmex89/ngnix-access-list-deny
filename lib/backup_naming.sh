@@ -7,6 +7,7 @@
 # Naming scheme (BACKUP_DIR / ACCESS_LIST_ID are caller-provided globals):
 #   Apply backup:   access_list_${ACCESS_LIST_ID}_YYYYMMDD_HHMMSS.json
 #   Safety backup:  access_list_${ACCESS_LIST_ID}_before_rollback_YYYYMMDD_HHMMSS.json
+#   Either may end in _<seq> (before .json) when the same second is already taken.
 #
 # Caller contract (globals read by this module):
 #   ACCESS_LIST_ID  — from .env
@@ -45,7 +46,7 @@ _backup_timestamp() {
 apply_backup_name() {
   local stem stamp
   stem=$(_backup_stem) || return 1
-  stamp=$(_backup_timestamp)
+  stamp=$(_backup_timestamp) || return 1
   printf '%s_%s.json' "$stem" "$stamp"
 }
 
@@ -54,8 +55,28 @@ safety_backup_name() {
   local stem tag stamp
   stem=$(_backup_stem) || return 1
   tag=$(_backup_safety_tag)
-  stamp=$(_backup_timestamp)
+  stamp=$(_backup_timestamp) || return 1
   printf '%s_%s_%s.json' "$stem" "$tag" "$stamp"
+}
+
+# ---------------------------------------------------------------------------
+# Publication
+# ---------------------------------------------------------------------------
+
+# Move a finished temp file to <dir>/<base_name>, adding _<seq> while the name
+# is taken, and print the final path. ln never overwrites and the file appears
+# with its content complete.
+# shortcut: needs hard links; revisit if BACKUP_DIR moves to a filesystem without.
+publish_backup() {
+  local tmp_file="$1" dir="$2" base_name="$3"
+  local candidate="$dir/$base_name" seq=1
+  until ln -T "$tmp_file" "$candidate" 2>/dev/null; do
+    [[ -e "$candidate" ]] || return 1
+    candidate="$dir/${base_name%.json}_$seq.json"
+    seq=$((seq + 1))
+  done
+  rm -f "$tmp_file"
+  printf '%s\n' "$candidate"
 }
 
 # ---------------------------------------------------------------------------
@@ -63,9 +84,9 @@ safety_backup_name() {
 # ---------------------------------------------------------------------------
 
 # Pick the newest Apply backup by parsing the real YYYYMMDD_HHMMSS timestamp
-# from each filename and comparing as integers.  Safety backups never match
-# the Apply pattern, so they are excluded.  Names are unique per timestamp,
-# so there are no ties.
+# from each filename and comparing as integers (with optional _<seq> suffix
+# tie-breaking same-second backups).  Safety backups never match the Apply
+# pattern, so they are excluded.
 #
 # Files that look like backups for this access list but fit neither naming
 # pattern are reported on stderr and ignored.
@@ -77,21 +98,23 @@ select_newest_apply_backup() {
   stem=$(_backup_stem) || return 1
   tag=$(_backup_safety_tag)
 
-  local best_file="" best_ts=0
-  local path name numeric_ts
+  local best_file="" best_ts=0 best_seq=-1
+  local path name numeric_ts numeric_seq
 
   while IFS= read -r path; do
     name="${path##*/}"
     # Quoted parts of a =~ pattern match literally, so an ID with regex
     # metacharacters cannot change the match.
-    if [[ "$name" =~ ^"$stem"_([0-9]{8})_([0-9]{6})\.json$ ]]; then
+    if [[ "$name" =~ ^"$stem"_([0-9]{8})_([0-9]{6})(_([0-9]+))?\.json$ ]]; then
       numeric_ts="${BASH_REMATCH[1]}${BASH_REMATCH[2]}"
+      numeric_seq="${BASH_REMATCH[4]:-0}"
       # 10# forces base 10 so a leading zero is never read as octal.
-      if ((10#$numeric_ts > best_ts)); then
+      if ((10#$numeric_ts > best_ts || (10#$numeric_ts == best_ts && 10#$numeric_seq > best_seq))); then
         best_ts=$((10#$numeric_ts))
+        best_seq=$((10#$numeric_seq))
         best_file="$path"
       fi
-    elif [[ "$name" =~ ^"$stem"_"$tag"_[0-9]{8}_[0-9]{6}\.json$ ]]; then
+    elif [[ "$name" =~ ^"$stem"_"$tag"_[0-9]{8}_[0-9]{6}(_[0-9]+)?\.json$ ]]; then
       : # safety backup: never selected by default
     elif [[ "$name" == "$stem"_* ]]; then
       echo "Warning: ignoring backup with unrecognised name: $name" >&2
