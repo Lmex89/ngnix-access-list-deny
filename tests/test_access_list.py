@@ -16,6 +16,23 @@ ROLLBACK_SCRIPT = REPO_ROOT / "bin" / "rollback_access_list.sh"
 SCRAPE_SCRIPT = REPO_ROOT / "bin" / "logs_reader_access_list.sh"
 
 
+ARG_LIMIT = 128 * 1024  # Linux's cap on a single command argument
+
+
+def make_ips(block, count):
+    # Long addresses, so fewer rules are needed to pass ARG_LIMIT.
+    return [f"{block}.{100 + i // 10000}.{100 + i // 100 % 100}.{100 + i % 100}"
+            for i in range(count)]
+
+
+def deny_rules(ips):
+    return [{"directive": "deny", "address": ip} for ip in ips]
+
+
+def compact_size(value):
+    return len(json.dumps(value, separators=(",", ":")))
+
+
 def setup_sandbox(directory, *scripts):
     if scripts:
         bin_dir = directory / "bin"
@@ -425,26 +442,46 @@ class AccessListUpdateTest(FailurePathsMixin, unittest.TestCase):
         self.assertIn("Access list would change: true", result.stderr)
 
     def test_apply_handles_access_list_and_blocklist_larger_than_one_argument(self):
-        # Linux caps a single command argument at 128 KiB; exceed it in both
-        # the live Access List JSON and the new Deny Rules JSON.
-        existing_ips = [f"10.1.{i // 250}.{i % 250 + 1}" for i in range(3200)]
-        new_ips = [f"10.2.{i // 250}.{i % 250 + 1}" for i in range(3200)]
-        self.current["clients"] = [
-            {"directive": "deny", "address": ip} for ip in existing_ips
-        ] + [{"directive": "allow", "address": "all"}]
-        self.assertGreater(len(json.dumps(self.current)), 128 * 1024)
-
-        (self.directory / "client_ips.txt").write_text("\n".join(new_ips) + "\n")
-        result = subprocess.run(
-            ["bash", str(self.directory / "bin" / "ngnix.sh")],
-            capture_output=True, text=True, timeout=60,
+        # Issue #41: existing-deny list, new-deny list, live state, payload and
+        # Backup are each larger than one argument may be.
+        existing_ips, new_ips = make_ips(101, 8000), make_ips(102, 3500)
+        self.current["clients"] = deny_rules(existing_ips) + [
+            {"directive": "allow", "address": "all"}
+        ]
+        self.assertGreater(compact_size(existing_ips), ARG_LIMIT)
+        self.assertGreater(compact_size(deny_rules(new_ips)), ARG_LIMIT)
+        temp_dir = self.directory / "tmp"
+        temp_dir.mkdir()
+        # One already-denied address checks the existing-deny filter.
+        (self.directory / "client_ips.txt").write_text(
+            "\n".join([existing_ips[0], *new_ips]) + "\n"
         )
+
+        def apply():
+            return subprocess.run(
+                ["bash", str(self.directory / "bin" / "ngnix.sh")],
+                capture_output=True, text=True, timeout=60,
+                env={**os.environ, "TMPDIR": str(temp_dir)},
+            )
+
+        result = apply()
         self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertIn(f"Updated {len(new_ips)} IP(s)", result.stdout)
         self.assertEqual(len(self.updates), 1)
         sent = self.updates[0]
-        self.assertGreater(len(json.dumps(sent)), 128 * 1024)
-        self.assertEqual(sent["clients"][-1], {"directive": "allow", "address": "all"})
-        self.assertEqual(len(sent["clients"]), len(existing_ips) + len(new_ips) + 1)
+        self.assertEqual(sent["clients"], deny_rules(existing_ips + new_ips) + [
+            {"directive": "allow", "address": "all"}
+        ])
+        backups = self.assert_backup_count(1)
+        self.assertEqual(json.loads(backups[0].read_text()), self.current)
+        self.assertEqual(list(temp_dir.iterdir()), [])
+
+        # The no-op skip still holds at this size.
+        self.current = sent
+        repeat = apply()
+        self.assertEqual(repeat.returncode, 0, msg=repeat.stderr)
+        self.assertIn("No changes", repeat.stdout)
+        self.assertEqual(len(self.updates), 1)
 
     # --- Ticket #13: Apply validates Blocklist at trust boundary ---
 
@@ -656,26 +693,32 @@ class RollbackTest(FailurePathsMixin, unittest.TestCase):
         self.assertEqual(directives, ["allow", "deny", "allow"])
 
     def test_rollback_handles_backup_larger_than_one_argument(self):
-        # Linux caps a single command argument at 128 KiB.
-        deny_ips = [f"10.3.{i // 250}.{i % 250 + 1}" for i in range(3200)]
-        self.backup_fixture["clients"] = [
-            {"directive": "deny", "address": ip} for ip in deny_ips
-        ] + [{"directive": "allow", "address": "all"}]
-        backup_text = json.dumps(self.backup_fixture, indent=2)
-        self.assertGreater(len(backup_text), 128 * 1024)
-        backup_file = self.directory / "access_list_backups" / "access_list_2_20260101_120000.json"
-        backup_file.write_text(backup_text)
-
-        result = subprocess.run(
-            ["bash", str(self.directory / "bin" / "rollback_access_list.sh")],
-            capture_output=True, text=True, timeout=60,
+        # Issue #41: Backup, live state and restore payload all exceed the limit.
+        allow_all = {"directive": "allow", "address": "all"}
+        self.backup_fixture["clients"] = deny_rules(make_ips(103, 3500)) + [allow_all]
+        self.current["clients"] = deny_rules(make_ips(104, 3500)) + [allow_all]
+        self.assertGreater(compact_size(self.backup_fixture), ARG_LIMIT)
+        self.assertGreater(compact_size(self.current), ARG_LIMIT)
+        backup_dir = self.directory / "access_list_backups"
+        (backup_dir / "access_list_2_20260101_120000.json").write_text(
+            json.dumps(self.backup_fixture)
         )
+
+        result = self.run_script()
         self.assertEqual(result.returncode, 0, msg=result.stderr)
         self.assertEqual(len(self.updates), 1)
-        sent = self.updates[0]
-        self.assertGreater(len(json.dumps(sent)), 128 * 1024)
-        self.assertEqual(len(sent["clients"]), len(deny_ips) + 1)
-        self.assertEqual(sent["clients"][-1], {"directive": "allow", "address": "all"})
+        self.assertEqual(self.updates[0]["clients"], self.backup_fixture["clients"])
+        safety = list(backup_dir.glob("access_list_2_before_rollback_*.json"))
+        self.assertEqual(json.loads(safety[0].read_text()), self.current)
+
+    def test_rollback_rejects_backup_with_several_documents(self):
+        (self.directory / "access_list_backups" / "access_list_2_20260101_120000.json").write_text(
+            json.dumps(self.backup_fixture) + "\n[]\n"
+        )
+        result = self.run_script()
+        self.assert_fails_loudly(result)
+        self.assertIn("exactly one Access List document", result.stderr)
+        self.assertIn("Failed to build restore payload", self.status_log_text())
 
     def test_rollback_writes_safety_backup_and_status_record(self):
         result = self.run_rollback()
