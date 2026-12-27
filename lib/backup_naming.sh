@@ -66,12 +66,49 @@ _tagged_backup_name() {
 
 # Filename for a before_rollback safety backup stamped with the current time.
 safety_backup_name() {
-  _tagged_backup_name "$(_backup_safety_tag)"
+  local tag
+  tag=$(_backup_safety_tag) || return 1
+  _tagged_backup_name "$tag"
 }
 
 # Filename for a dry_run backup stamped with the current time.
 dry_run_backup_name() {
-  _tagged_backup_name "$(_backup_dry_run_tag)"
+  local tag
+  tag=$(_backup_dry_run_tag) || return 1
+  _tagged_backup_name "$tag"
+}
+
+# Suffix for a safety backup (passed to write_backup / backup_name_for_suffix).
+safety_backup_suffix() {
+  local tag
+  tag=$(_backup_safety_tag) || return 1
+  printf '_%s' "$tag"
+}
+
+# Suffix for a Dry Run backup (passed to write_backup / backup_name_for_suffix).
+dry_run_backup_suffix() {
+  local tag
+  tag=$(_backup_dry_run_tag) || return 1
+  printf '_%s' "$tag"
+}
+
+# Filename for a backup identified by suffix: "" (Apply), "_dry_run", or
+# "_before_rollback".  Unknown suffixes print an error to stderr and return 1.
+backup_name_for_suffix() {
+  local suffix="${1:-}"
+  local dry_run_suffix safety_suffix
+  dry_run_suffix=$(dry_run_backup_suffix) || return 1
+  safety_suffix=$(safety_backup_suffix) || return 1
+
+  case "$suffix" in
+    "") apply_backup_name ;;
+    "$dry_run_suffix") dry_run_backup_name ;;
+    "$safety_suffix") safety_backup_name ;;
+    *)
+      echo "ERROR: unknown backup suffix '$suffix'" >&2
+      return 1
+      ;;
+  esac
 }
 
 # ---------------------------------------------------------------------------
@@ -111,8 +148,8 @@ publish_backup() {
 select_newest_apply_backup() {
   local stem safety_tag dry_run_tag
   stem=$(_backup_stem) || return 1
-  safety_tag=$(_backup_safety_tag)
-  dry_run_tag=$(_backup_dry_run_tag)
+  safety_tag=$(_backup_safety_tag) || return 1
+  dry_run_tag=$(_backup_dry_run_tag) || return 1
 
   local best_file="" best_ts=0 best_seq=-1
   local path name numeric_ts numeric_seq

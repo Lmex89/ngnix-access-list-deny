@@ -1519,18 +1519,42 @@ source '{REPO_ROOT}/lib/npm_client.sh'
         self.assertNotIn("Warning", result.stderr)
 
     def test_same_second_backups_leave_two_distinct_files(self):
-        result = self.bash(
-            7,
-            "date() { echo '20261227_120000'; }\n"
-            "write_backup '{\"run\":1}'\n"
-            "write_backup '{\"run\":2}'",
-        )
-        self.assertEqual(result.returncode, 0, msg=result.stderr)
-        paths = [Path(p) for p in result.stdout.strip().splitlines()]
-        self.assertEqual(len(paths), 2, msg=result.stdout)
-        self.assertNotEqual(paths[0], paths[1])
-        self.assertEqual(json.loads(paths[0].read_text()), {"run": 1})
-        self.assertEqual(json.loads(paths[1].read_text()), {"run": 2})
+        cases = [
+            (
+                "apply",
+                "",
+                r"^access_list_7_20261227_120000\.json$",
+                r"^access_list_7_20261227_120000_1\.json$",
+            ),
+            (
+                "safety",
+                " _before_rollback",
+                r"^access_list_7_before_rollback_20261227_120000\.json$",
+                r"^access_list_7_before_rollback_20261227_120000_1\.json$",
+            ),
+            (
+                "dry_run",
+                " _dry_run",
+                r"^access_list_7_dry_run_20261227_120000\.json$",
+                r"^access_list_7_dry_run_20261227_120000_1\.json$",
+            ),
+        ]
+        for label, suffix_arg, first_pattern, second_pattern in cases:
+            with self.subTest(kind=label):
+                result = self.bash(
+                    7,
+                    "date() { echo '20261227_120000'; }\n"
+                    f"write_backup '{{\"run\":1}}'{suffix_arg}\n"
+                    f"write_backup '{{\"run\":2}}'{suffix_arg}",
+                )
+                self.assertEqual(result.returncode, 0, msg=result.stderr)
+                paths = [Path(p) for p in result.stdout.strip().splitlines()]
+                self.assertEqual(len(paths), 2, msg=result.stdout)
+                self.assertNotEqual(paths[0], paths[1])
+                self.assertRegex(paths[0].name, first_pattern)
+                self.assertRegex(paths[1].name, second_pattern)
+                self.assertEqual(json.loads(paths[0].read_text()), {"run": 1})
+                self.assertEqual(json.loads(paths[1].read_text()), {"run": 2})
 
     def test_same_second_concurrent_backups_leave_two_distinct_files(self):
         result = self.bash(
@@ -1547,36 +1571,6 @@ source '{REPO_ROOT}/lib/npm_client.sh'
         self.assertEqual(len(files), 2, msg=files)
         runs = sorted(json.loads(f.read_text())["run"] for f in files)
         self.assertEqual(runs, [1, 2])
-
-    def test_same_second_safety_backups_leave_two_distinct_files(self):
-        result = self.bash(
-            7,
-            "date() { echo '20261227_120000'; }\n"
-            "write_backup '{\"run\":1}' _before_rollback\n"
-            "write_backup '{\"run\":2}' _before_rollback",
-        )
-        self.assertEqual(result.returncode, 0, msg=result.stderr)
-        paths = [Path(p) for p in result.stdout.strip().splitlines()]
-        self.assertEqual(len(paths), 2, msg=result.stdout)
-        self.assertNotEqual(paths[0], paths[1])
-        self.assertEqual(json.loads(paths[0].read_text()), {"run": 1})
-        self.assertEqual(json.loads(paths[1].read_text()), {"run": 2})
-
-    def test_same_second_dry_run_backups_leave_two_distinct_files(self):
-        result = self.bash(
-            7,
-            "date() { echo '20261227_120000'; }\n"
-            "write_backup '{\"run\":1}' _dry_run\n"
-            "write_backup '{\"run\":2}' _dry_run",
-        )
-        self.assertEqual(result.returncode, 0, msg=result.stderr)
-        paths = [Path(p) for p in result.stdout.strip().splitlines()]
-        self.assertEqual(len(paths), 2, msg=result.stdout)
-        self.assertNotEqual(paths[0], paths[1])
-        self.assertRegex(paths[0].name, r"^access_list_7_dry_run_20261227_120000\.json$")
-        self.assertRegex(paths[1].name, r"^access_list_7_dry_run_20261227_120000_1\.json$")
-        self.assertEqual(json.loads(paths[0].read_text()), {"run": 1})
-        self.assertEqual(json.loads(paths[1].read_text()), {"run": 2})
 
     def test_backup_permissions_follow_umask(self):
         result = self.bash("2", 'umask 022; f=$(write_backup "{}"); stat -c %a "$f"')
