@@ -40,9 +40,6 @@ main() {
   # --- Fetch current access list ---
   CURRENT=$(fetch_access_list)
 
-  # --- Backup current state ---
-  BACKUP_FILE=$(write_backup "$CURRENT")
-
   # --- Extract currently denied IPs ---
   local CURRENT_DENY_IPS_JSON
   CURRENT_DENY_IPS_JSON=$(jq -c '
@@ -56,7 +53,7 @@ main() {
   }
 
   # Validate that CURRENT_DENY_IPS_JSON is valid JSON
-  if ! jq . <<<"$CURRENT_DENY_IPS_JSON" >/dev/null 2>&1; then
+  if ! jq empty <<<"$CURRENT_DENY_IPS_JSON" >/dev/null 2>&1; then
     echo "ERROR: Extracted deny IPs are not valid JSON" >&2
     echo "DEBUG: CURRENT_DENY_IPS_JSON=$CURRENT_DENY_IPS_JSON" >&2
     log_status "ERROR: Extracted deny IPs are not valid JSON"
@@ -132,8 +129,17 @@ main() {
   local PAYLOAD
   PAYLOAD=$(build_access_list_payload "$CURRENT" "$DENY_RULES")
 
-  # --- Dry-run: show what would change and stop ---
+  # --- The payload module answers whether the plan differs from live ---
+  local PLANNED_CHANGES
+  PLANNED_CHANGES=$(payload_differs_from_live "$CURRENT" "$PAYLOAD") || {
+    echo "ERROR: Failed to compare planned payload with live access list" >&2
+    log_status "ERROR: Failed to compare planned payload with live access list"
+    exit 1
+  }
+
+  # --- Dry-run: back up, show what would change and stop ---
   if $dry_run; then
+    BACKUP_FILE=$(write_backup "$CURRENT")
     echo "=== DRY RUN — no changes will be applied ===" >&2
     echo "New deny rules to add: $NEW_DENY_COUNT" >&2
     if [[ "$NEW_DENY_COUNT" -gt 0 ]]; then
@@ -147,7 +153,16 @@ main() {
     exit 0
   fi
 
-  # --- Apply update ---
+  # --- No-op: the plan equals the live state; no Backup, no PUT ---
+  if [[ "$PLANNED_CHANGES" != "true" ]]; then
+    log_status "INFO: No changes; access list $ACCESS_LIST_ID already matches the plan"
+    echo "No changes: access list $ACCESS_LIST_ID already matches the plan"
+    exit 0
+  fi
+
+  # --- Backup current state, then apply ---
+  BACKUP_FILE=$(write_backup "$CURRENT")
+
   put_access_list "$PAYLOAD" "update" || exit 1
 
   echo "$BODY" | jq .

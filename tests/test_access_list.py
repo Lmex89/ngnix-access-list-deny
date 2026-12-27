@@ -294,6 +294,22 @@ class AccessListUpdateTest(FailurePathsMixin, unittest.TestCase):
         self.run_update("198.51.100.1\n")
         self.assertIn("Updated 1 IP(s)", self.status_log_text())
 
+    def test_apply_without_changes_sends_no_put_and_creates_no_backup(self):
+        # Issue #40: planned payload equal to the live Access List (same rules,
+        # same order, Allow-all Rule present) -> no PUT, no Backup, no-op reported.
+        self.current["clients"] = [
+            {"directive": "deny", "address": "203.0.113.7"},
+            {"directive": "allow", "address": "all"},
+        ]
+        self.run_update("203.0.113.7\n")
+        self.assertEqual(self.updates, [])
+        backup_dir = self.directory / "access_list_backups"
+        self.assertFalse(
+            backup_dir.exists() and any(backup_dir.iterdir()),
+            "no-op Apply must not create a Backup",
+        )
+        self.assertIn("No changes", self.status_log_text())
+
     def test_dry_run_does_not_update_access_list(self):
         self.run_update("198.51.100.1\n", "--dry-run")
         self.assertEqual(self.updates, [])

@@ -53,3 +53,18 @@ build_access_list_payload() {
 build_restore_payload() {
   build_access_list_payload "$1" "[]" true
 }
+
+# Answer whether a planned payload differs from the live Access List.
+# "Differs" compares the resulting rules and their order with the live ones
+# (spec #35): reordering or a missing Allow-all Rule count as changes even
+# with zero new Deny Rules, so a count-based skip test is not safe here.
+# Usage: payload_differs_from_live '<current_json>' '<payload_json>'
+# Echoes "true" or "false"; fails on invalid JSON input.
+payload_differs_from_live() {
+  jq -n \
+    --argjson current "$1" \
+    --argjson payload "$2" '
+    (($current.clients // []) | map({directive, address}))
+      != ($payload.clients | map({directive, address}))
+  '
+}
