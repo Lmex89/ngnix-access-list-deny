@@ -65,7 +65,7 @@ Docker variables and does not touch `logs.txt`; it **does** append new IPs to th
   `lib/payload_builder.sh` before changing this; dropping these behaviors can lock users out
   or wipe basic-auth users.
 - Rollback: resolves explicit path/filename or defaults to the newest Apply backup
-  (`*_before_rollback_*` safety snapshots are excluded unless passed explicitly), validates
+  (`*_dry_run_*` backups and `*_before_rollback_*` safety snapshots are excluded unless passed explicitly), validates
   JSON, saves current state as a safety snapshot, then `PUT`s with password blanking,
   allow-all preservation, dedupe, and the backup's original client order (no deny-first
   sort). No dry-run.
