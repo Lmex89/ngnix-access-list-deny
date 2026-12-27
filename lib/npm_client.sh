@@ -33,12 +33,8 @@ api_request() {
   HTTP_CODE=""
   BODY=""
 
-  local response_file
-  response_file=$(mktemp)
-
-  local http_code
   local curl_args=(
-    -sS -w "%{http_code}"
+    -sS -w '\n%{http_code}'
     --connect-timeout "${NPM_CONNECT_TIMEOUT:-10}"
     --max-time "${NPM_MAX_TIME:-30}"
     -X "$method"
@@ -48,21 +44,21 @@ api_request() {
   if [[ -n "${TOKEN:-}" ]]; then
     curl_args+=(-H "Authorization: Bearer $TOKEN")
   fi
-
+  # Body over stdin, not -d "$data": Linux caps one argument at 128 KiB.
   if [[ -n "$data" ]]; then
-    curl_args+=(-d "$data")
+    curl_args+=(--data-binary @-)
   fi
 
-  http_code=$(curl "${curl_args[@]}" -o "$response_file") || {
-    rm -f "$response_file"
+  # The status code is the last output line, so no response file is needed.
+  local response
+  response=$(printf '%s' "$data" | curl "${curl_args[@]}") || {
     echo "ERROR: curl request failed: $method $url" >&2
     log_status "ERROR: curl request failed: $method $url"
     return 1
   }
 
-  BODY=$(cat "$response_file")
-  rm -f "$response_file"
-  HTTP_CODE="$http_code"
+  BODY="${response%$'\n'*}"
+  HTTP_CODE="${response##*$'\n'}"
 }
 
 # ---------------------------------------------------------------------------
