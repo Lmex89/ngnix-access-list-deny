@@ -3,36 +3,13 @@
 # Sourced by logs_reader_access_list.sh (Scrape)
 #
 # Reads candidate log lines from stdin and prints unique, validated Client IPs
-# to stdout (one per line). Zero matches is success (empty output, return 0).
+# with their first log line to stdout (one per line). Zero matches is success
+# (empty output, return 0).
 # Dependencies: validate_ipv4 from lib/ipv4_validator.sh (callers source both).
 # Never calls exit.
 
 _extract_error() {
   echo "Error: Failed to extract client IPs from log lines" >&2
-}
-
-# Extract unique, valid IPv4 Client IPs from candidate log lines on stdin.
-# Warns on stderr and skips malformed IPv4 candidates (e.g., octets > 255).
-# Returns 0 on success (including zero matches), 1 on read/extraction failure.
-extract_client_ips() {
-  local extracted ip_list line
-  extracted=$(extract_client_ip_lines) || return 1
-  if [[ -z "$extracted" ]]; then
-    return 0
-  fi
-
-  ip_list=$(
-    set -o pipefail
-    while IFS= read -r line; do
-      printf '%s\n' "${line%%$'\t'*}"
-    done <<<"$extracted" | sort -u
-  ) || {
-    _extract_error
-    return 1
-  }
-
-  printf '%s\n' "$ip_list"
-  return 0
 }
 
 # Extract unique, valid IPv4 Client IPs along with the first log line that

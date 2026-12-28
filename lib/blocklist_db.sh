@@ -6,7 +6,18 @@
 # All timestamps are UTC ISO-8601 (empty for imported entries / while active).
 # All SQL is fed over stdin with a busy timeout (.timeout 5000) and .bail on.
 # Dependencies: validate_ipv4 from lib/ipv4_validator.sh (callers source both).
+# The backup functions also need publish_backup from lib/backup_naming.sh and
+# log_status from lib/env.sh (their callers source those too).
 # Never calls exit.
+
+# Fixed locations under the repository root.
+blocklist_db_path() {
+  printf '%s/blocklist.db' "$1"
+}
+
+blocklist_db_backup_dir() {
+  printf '%s/blocklist_backups' "$1"
+}
 
 # Escape single quotes for safe embedding inside a SQL single-quoted literal.
 _blocklist_db_sql_escape() {
@@ -27,10 +38,9 @@ _blocklist_db_exec() {
     echo "Error: Missing required command: sqlite3" >&2
     return 1
   fi
-  local timeout_ms="${BLOCKLIST_DB_TIMEOUT_MS:-5000}"
   {
     printf '.bail on\n'
-    printf '.timeout %s\n' "$timeout_ms"
+    printf '.timeout 5000\n'
     cat
   } | sqlite3 -noheader -batch "$db_file"
 }
@@ -66,6 +76,57 @@ blocklist_db_require_exists() {
   return 0
 }
 
+# INSERT OR IGNORE every row of <rows_file> in one transaction, then print the
+# result of <count_sql>. Rows are "<ip>\t<first_log_line>" when <created_at> is
+# set, and bare IPs (imported entries, no metadata) when it is empty.
+# <action> (import|insert) only words the error messages.
+_blocklist_db_insert_rows() {
+  local db_file="$1" rows_file="$2" created_at="$3" count_sql="$4" action="$5"
+
+  local sql_file
+  sql_file=$(mktemp) || {
+    echo "Error: Failed to create temporary SQL file" >&2
+    return 1
+  }
+
+  local escaped_ts entry ip log_line escaped_ip escaped_line
+  escaped_ts=$(_blocklist_db_sql_escape "$created_at")
+
+  {
+    printf 'BEGIN IMMEDIATE;\n'
+    while IFS= read -r entry || [[ -n "$entry" ]]; do
+      [[ -z "$entry" ]] && continue
+      ip="$entry"
+      log_line=""
+      if [[ -n "$created_at" ]]; then
+        ip="${entry%%$'\t'*}"
+        log_line="${entry#*$'\t'}"
+      fi
+      if ! validate_ipv4 "$ip"; then
+        echo "Error: Refusing to $action invalid IPv4 address: $ip" >&2
+        rm -f "$sql_file"
+        return 1
+      fi
+      escaped_ip=$(_blocklist_db_sql_escape "$ip")
+      escaped_line=$(_blocklist_db_sql_escape "$log_line")
+      printf "INSERT OR IGNORE INTO blocklist (ip, created_at, first_log_line, revoked_at) VALUES ('%s', '%s', '%s', '');\n" \
+        "$escaped_ip" "$escaped_ts" "$escaped_line"
+    done <"$rows_file"
+    printf 'COMMIT;\n'
+    printf '%s\n' "$count_sql"
+  } >"$sql_file" || {
+    rm -f "$sql_file"
+    echo "Error: Failed to prepare $action SQL" >&2
+    return 1
+  }
+
+  local count rc=0
+  count=$(_blocklist_db_exec "$db_file" <"$sql_file") || rc=$?
+  rm -f "$sql_file"
+  [[ "$rc" -eq 0 ]] || return 1
+  printf '%s\n' "$count"
+}
+
 # Insert unique valid IPv4 addresses from <valid_ips_file> with unknown metadata
 # (empty created_at, first_log_line, revoked_at) in a single transaction.
 # Prints the resulting row count to stdout.
@@ -77,40 +138,11 @@ blocklist_db_import_valid_ips() {
     return 1
   fi
 
-  local ip escaped_ip sql_file
-  sql_file=$(mktemp) || {
-    echo "Error: Failed to create temporary SQL file" >&2
-    return 1
-  }
-
-  {
-    printf 'BEGIN IMMEDIATE;\n'
-    while IFS= read -r ip || [[ -n "$ip" ]]; do
-      [[ -z "$ip" ]] && continue
-      if ! validate_ipv4 "$ip"; then
-        echo "Error: Refusing to import invalid IPv4 address: $ip" >&2
-        rm -f "$sql_file"
-        return 1
-      fi
-      escaped_ip=$(_blocklist_db_sql_escape "$ip")
-      printf "INSERT OR IGNORE INTO blocklist (ip, created_at, first_log_line, revoked_at) VALUES ('%s', '', '', '');\n" "$escaped_ip"
-    done <"$valid_ips_file"
-    printf 'COMMIT;\n'
-    printf 'SELECT COUNT(*) FROM blocklist;\n'
-  } >"$sql_file" || {
-    rm -f "$sql_file"
-    echo "Error: Failed to prepare import SQL" >&2
-    return 1
-  }
-
-  local row_count rc=0
-  row_count=$(_blocklist_db_exec "$db_file" <"$sql_file") || rc=$?
-  rm -f "$sql_file"
-  if [[ "$rc" -ne 0 ]]; then
+  _blocklist_db_insert_rows "$db_file" "$valid_ips_file" "" \
+    'SELECT COUNT(*) FROM blocklist;' import || {
     echo "Error: Failed to import IPs into $db_file" >&2
     return 1
-  fi
-  printf '%s\n' "$row_count"
+  }
 }
 
 # Insert new Client IPs with UTC creation time and first matching log line.
@@ -127,47 +159,11 @@ blocklist_db_insert_entries() {
   fi
   blocklist_db_require_exists "$db_file" || return 1
 
-  local sql_file
-  sql_file=$(mktemp) || {
-    echo "Error: Failed to create temporary SQL file" >&2
-    return 1
-  }
-
-  local escaped_ts entry ip log_line escaped_ip escaped_line
-  escaped_ts=$(_blocklist_db_sql_escape "$created_at")
-
-  {
-    printf 'BEGIN IMMEDIATE;\n'
-    while IFS= read -r entry || [[ -n "$entry" ]]; do
-      [[ -z "$entry" ]] && continue
-      ip="${entry%%$'\t'*}"
-      log_line="${entry#*$'\t'}"
-      if ! validate_ipv4 "$ip"; then
-        echo "Error: Refusing to insert invalid IPv4 address: $ip" >&2
-        rm -f "$sql_file"
-        return 1
-      fi
-      escaped_ip=$(_blocklist_db_sql_escape "$ip")
-      escaped_line=$(_blocklist_db_sql_escape "$log_line")
-      printf "INSERT OR IGNORE INTO blocklist (ip, created_at, first_log_line, revoked_at) VALUES ('%s', '%s', '%s', '');\n" \
-        "$escaped_ip" "$escaped_ts" "$escaped_line"
-    done <"$entries_file"
-    printf 'SELECT total_changes();\n'
-    printf 'COMMIT;\n'
-  } >"$sql_file" || {
-    rm -f "$sql_file"
-    echo "Error: Failed to prepare insert SQL" >&2
-    return 1
-  }
-
-  local inserted_count rc=0
-  inserted_count=$(_blocklist_db_exec "$db_file" <"$sql_file") || rc=$?
-  rm -f "$sql_file"
-  if [[ "$rc" -ne 0 ]]; then
+  _blocklist_db_insert_rows "$db_file" "$entries_file" "$created_at" \
+    'SELECT total_changes();' insert || {
     echo "Error: Failed to insert entries into $db_file" >&2
     return 1
-  fi
-  printf '%s\n' "$inserted_count"
+  }
 }
 
 # List active (non-revoked) Client IPs from <db_file>, one per line.
@@ -191,6 +187,7 @@ SQL
 
 # Soft-revoke one active Client IP by setting revoked_at to a UTC timestamp.
 # Fails cleanly for invalid IPv4, missing DB, unknown IP, or already-revoked IP.
+# Returns 0 on success, 2 if already revoked, 1 on any other failure.
 # Usage: blocklist_db_revoke <db_file> <ip> <revoked_at>
 blocklist_db_revoke() {
   local db_file="${1:-}"
@@ -238,7 +235,7 @@ SQL
       ;;
     already_revoked)
       echo "Error: IP is already revoked: $ip" >&2
-      return 1
+      return 2
       ;;
     active)
       if [[ "$updated" != "1" ]]; then
@@ -255,18 +252,14 @@ SQL
 }
 
 # Create a consistent online backup of <db_file> inside <backup_dir>, keeping
-# only the most recent <max_copies> copies (default: 30).
+# only the most recent 30 copies.
 # Prints the created backup path to stdout.
 blocklist_db_backup() {
   local db_file="${1:-}"
   local backup_dir="${2:-}"
-  local max_copies="${3:-30}"
+  local max_copies=30
   if [[ -z "$db_file" || -z "$backup_dir" ]]; then
     echo "Error: db_file and backup_dir are required" >&2
-    return 1
-  fi
-  if ! [[ "$max_copies" =~ ^0*[1-9][0-9]*$ ]]; then
-    echo "Error: max_copies must be a positive integer, got '$max_copies'" >&2
     return 1
   fi
   blocklist_db_require_exists "$db_file" || return 1
@@ -293,19 +286,12 @@ blocklist_db_backup() {
     return 1
   fi
 
-  local base="blocklist_${ts}"
-  local candidate="$backup_dir/${base}.db"
-  local attempt=1
-  while ! ln "$tmp_backup" "$candidate" 2>/dev/null; do
-    if [[ "$attempt" -gt 100 ]]; then
-      rm -f "$tmp_backup"
-      echo "Error: Failed to publish backup in $backup_dir" >&2
-      return 1
-    fi
-    candidate="$backup_dir/${base}_${attempt}.db"
-    attempt=$((attempt + 1))
-  done
-  rm -f "$tmp_backup"
+  local candidate
+  candidate=$(publish_backup "$tmp_backup" "$backup_dir" "blocklist_${ts}.db") || {
+    rm -f "$tmp_backup"
+    echo "Error: Failed to publish backup in $backup_dir" >&2
+    return 1
+  }
 
   # Prune oldest backups beyond max_copies.
   local existing=()
@@ -324,4 +310,26 @@ blocklist_db_backup() {
   fi
 
   printf '%s\n' "$candidate"
+}
+
+# Back up <db_file> unless a copy in <backup_dir> is already at least as new, so
+# a failed or interrupted backup is retried by the next caller.
+# Prints the new backup path, or nothing when no backup was needed.
+# shortcut: compares mtimes, so a commit landing while another process finishes
+# a copy is only picked up after the next change; lock both if that matters.
+blocklist_db_backup_if_stale() {
+  local db_file="${1:-}"
+  local backup_dir="${2:-}"
+  if [[ -z "$db_file" || -z "$backup_dir" ]]; then
+    echo "Error: db_file and backup_dir are required" >&2
+    return 1
+  fi
+  blocklist_db_require_exists "$db_file" || return 1
+
+  local copy
+  # An unmatched glob stays literal and counts as older than the database.
+  for copy in "$backup_dir"/blocklist_*.db; do
+    [[ "$db_file" -nt "$copy" ]] || return 0
+  done
+  blocklist_db_backup "$db_file" "$backup_dir"
 }

@@ -9,6 +9,7 @@ trap 'echo "ERROR: $(basename "$0") failed at line $LINENO" >&2' ERR
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 source "$REPO_ROOT/lib/env.sh"
+source "$REPO_ROOT/lib/backup_naming.sh"
 source "$REPO_ROOT/lib/ipv4_validator.sh"
 source "$REPO_ROOT/lib/ip_extractor.sh"
 source "$REPO_ROOT/lib/blocklist_db.sh"
@@ -33,8 +34,9 @@ check_dependencies() {
 # Helpers
 # ---------------------------------------------------------------------------
 OUTPUT_FILE="$REPO_ROOT/logs.txt"
-DB_FILE="$REPO_ROOT/blocklist.db"
-DB_BACKUP_DIR="$REPO_ROOT/blocklist_backups"
+DB_FILE=$(blocklist_db_path "$REPO_ROOT")
+DB_BACKUP_DIR=$(blocklist_db_backup_dir "$REPO_ROOT")
+STATUS_LOG="$REPO_ROOT/pipeline_status.log"
 
 print_usage() {
   echo "Usage: $(basename "$0") [log_file]"
@@ -134,6 +136,7 @@ main() {
 
   if [[ ! -s "$entries_file" ]]; then
     echo "No valid client IPs found." >&2
+    blocklist_db_backup_if_stale "$DB_FILE" "$DB_BACKUP_DIR" >/dev/null || return 1
     exit 0
   fi
 
@@ -143,12 +146,8 @@ main() {
     return 1
   }
 
-  local inserted_count
-  inserted_count=$(blocklist_db_insert_entries "$DB_FILE" "$entries_file" "$created_at") || return 1
-
-  if ((inserted_count > 0)); then
-    blocklist_db_backup "$DB_FILE" "$DB_BACKUP_DIR" >/dev/null || return 1
-  fi
+  blocklist_db_insert_entries "$DB_FILE" "$entries_file" "$created_at" >/dev/null || return 1
+  blocklist_db_backup_if_stale "$DB_FILE" "$DB_BACKUP_DIR" >/dev/null || return 1
 
   local entry
   while IFS= read -r entry || [[ -n "$entry" ]]; do

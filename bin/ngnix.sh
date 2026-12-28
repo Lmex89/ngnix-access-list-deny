@@ -19,7 +19,7 @@ init_env "$REPO_ROOT" NPM_URL NPM_EMAIL NPM_PASSWORD ACCESS_LIST_ID
 # ---------------------------------------------------------------------------
 # Script-specific paths
 # ---------------------------------------------------------------------------
-DB_FILE="$REPO_ROOT/blocklist.db"
+DB_FILE=$(blocklist_db_path "$REPO_ROOT")
 BACKUP_DIR="$REPO_ROOT/access_list_backups"
 STATUS_LOG="$REPO_ROOT/pipeline_status.log"
 
@@ -105,20 +105,11 @@ main() {
     log_status "ERROR: Failed to read or process active IPs from $DB_FILE"
     exit 1
   }
-  if [[ -s "$malformed_file" ]]; then
-    local malformed_count malformed escaped
-    malformed_count=$(wc -l <"$malformed_file") || {
-      echo "ERROR: Failed to count malformed lines in $DB_FILE" >&2
-      log_status "ERROR: Failed to count malformed lines in $DB_FILE"
-      exit 1
-    }
-    log_status "WARNING: ${malformed_count} malformed line(s) rejected in $DB_FILE"
-    while IFS= read -r malformed || [[ -n "$malformed" ]]; do
-      escaped="${malformed//$'\r'/\\r}"
-      echo "WARNING: Rejecting malformed line in $DB_FILE: '$escaped'" >&2
-      log_status "WARNING: Rejected malformed line: '$escaped'"
-    done <"$malformed_file"
-  fi
+  report_malformed_lines "$malformed_file" "$DB_FILE" log_status >/dev/null || {
+    echo "ERROR: Failed to count malformed lines in $DB_FILE" >&2
+    log_status "ERROR: Failed to count malformed lines in $DB_FILE"
+    exit 1
+  }
 
   # Build deny rules from validated IPs, excluding already-existing denies.
   # Pass existing denies via --slurpfile, not --argjson, to avoid the 128 KiB arg limit.

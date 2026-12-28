@@ -14,7 +14,7 @@ source "$REPO_ROOT/lib/blocklist_db.sh"
 # ---------------------------------------------------------------------------
 # Fixed paths at repository root
 # ---------------------------------------------------------------------------
-DB_FILE="$REPO_ROOT/blocklist.db"
+DB_FILE=$(blocklist_db_path "$REPO_ROOT")
 DEFAULT_SOURCE_FILE="$REPO_ROOT/client_ips.txt"
 
 print_usage() {
@@ -71,14 +71,8 @@ main() {
 
   read_blocklist "$source_file" "$valid_ips_file" "$malformed_file" || exit 1
 
-  local malformed_count=0 malformed escaped
-  if [[ -s "$malformed_file" ]]; then
-    malformed_count=$(wc -l <"$malformed_file")
-    while IFS= read -r malformed || [[ -n "$malformed" ]]; do
-      escaped="${malformed//$'\r'/\\r}"
-      echo "WARNING: Rejecting malformed line in $source_file: '$escaped'" >&2
-    done <"$malformed_file"
-  fi
+  local malformed_count
+  malformed_count=$(report_malformed_lines "$malformed_file" "$source_file") || exit 1
 
   local valid_count=0 unique_valid_count=0
   if [[ -s "$valid_ips_file" ]]; then

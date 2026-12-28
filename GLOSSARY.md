@@ -45,7 +45,7 @@ _Avoid_: rollback, unban
 ### Operations
 
 **Scrape**:
-Read recent matching proxy log lines and insert newly seen **Suspicious Client IPs** (with UTC creation time and first matching log line) into the **Blocklist**. Never removes or reactivates revoked entries, and backs up the database only when a row is inserted.
+Read recent matching proxy log lines and insert newly seen **Suspicious Client IPs** (with UTC creation time and first matching log line) into the **Blocklist**. Never removes or reactivates revoked entries, and backs up the database when no copy is as new as it.
 _Avoid_: harvest, collect
 
 **Apply**:
@@ -61,7 +61,7 @@ A preview of an **Apply**: reports whether the **Access List** would change and 
 _Avoid_: test mode, simulation
 
 **Backup**:
-A snapshot of state taken before mutations: JSON snapshots of the whole **Access List** (taken before every Apply mutation, **Dry Run**, and **Rollback**), and SQLite copies of the **Blocklist** database in `blocklist_backups/` (taken when **Scrape** inserts a row or on revocation, retaining the last 30 copies).
+A saved copy of state. JSON snapshots of the whole **Access List** are taken before every Apply mutation, **Dry Run**, and **Rollback**. SQLite copies of the **Blocklist** database in `blocklist_backups/` are taken after it changes (by **Scrape** or on revocation, retried by a later run if one fails), retaining the last 30 copies.
 _Avoid_: dump, export
 
 **Rollback**:

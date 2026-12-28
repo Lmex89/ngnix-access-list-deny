@@ -66,8 +66,11 @@ lines look like `[Client 203.0.113.9] denied`.
   `LINES_TO_READ` **matching** lines into `logs.txt` and prints it; file arg → prints that
   file. `main` stores the lines in a temp file; `extract_client_ip_lines` extracts
   `[Client <ipv4>]` and its first matching log line, validating octets; `INSERT OR IGNORE`
-  adds only unseen IPs (never reactivating revoked entries) and backs up `blocklist.db` to
-  `blocklist_backups/` (last 30 copies) only when at least one row was inserted. Zero matches
+  adds only unseen IPs (never reactivating revoked entries). Every successful fetch, matches
+  or not, then calls `blocklist_db_backup_if_stale`: it copies `blocklist.db` to
+  `blocklist_backups/` (last 30 copies) when no copy exists or the database is newer than
+  every copy, so a failed backup is retried (the first Scrape after import copies even with
+  zero inserts). Zero matches
   is success (`grep` exit 1); only `grep` exit >1 is a failure. `FILTER_PATTERN` is embedded
   in single quotes inside `bash -c`, so it cannot contain a single quote.
 - Apply: auth `POST /tokens` → `GET access-lists/{id}?expand=clients,items` → read active
@@ -82,8 +85,9 @@ lines look like `[Client 203.0.113.9] denied`.
   or wipe basic-auth users.
 - Revoke (`bin/revoke_ip.sh <ipv4>`): validates IPv4, marks the active row in `blocklist.db`
   with a UTC `revoked_at` (fails cleanly for unknown, already-revoked, invalid IP, or missing
-  DB), backs up `blocklist.db` (last 30 copies), and reminds the operator to delete the Deny
-  Rule in the NPM UI.
+  DB), logs it and reminds the operator to delete the Deny Rule in the NPM UI, then copies
+  `blocklist.db` if stale. A failed copy exits 1 with the revocation still in effect; an
+  already-revoked IP also exits 1 but retries the copy and repeats the reminder.
 - Import (`bin/import_blocklist.sh [source_file]`): one-time import from `client_ips.txt`
   (or given path) into a new `blocklist.db` built aside and moved atomically into place.
   Refuses to run if `blocklist.db` already exists, reports malformed lines, verifies counts,
@@ -99,11 +103,13 @@ lines look like `[Client 203.0.113.9] denied`.
   `backup_naming.sh` (single backup naming, writing, selection, and shared
   `snapshot_and_write_access_list` step; explicit `backup_dir`/`access_list_id` inputs;
   depends on `env.sh`, and `snapshot_and_write_access_list` calls `put_access_list` from
-  `npm_client.sh`), `blocklist.sh` (Blocklist validation and legacy text read/append helpers;
+  `npm_client.sh`; `publish_backup` also publishes the database copies), `blocklist.sh`
+  (text Blocklist reads, validation, and Malformed Line reporting, used by Apply and import;
   depends on `validate_ipv4` from `lib/ipv4_validator.sh`), `blocklist_db.sh` (single owner of
-  SQLite Blocklist queries, escaping, busy timeout, revocation, and 30-copy online backups;
-  depends on `validate_ipv4` from `lib/ipv4_validator.sh`), `ip_extractor.sh`
-  (`extract_client_ips` and `extract_client_ip_lines`, used by Scrape; depends on
+  SQLite Blocklist paths, queries, escaping, busy timeout, revocation, and 30-copy online
+  backups; depends on `validate_ipv4` from `lib/ipv4_validator.sh`, and its backup functions
+  on `backup_naming.sh` and `env.sh`), `ip_extractor.sh`
+  (`extract_client_ip_lines`, used by Scrape; depends on
   `validate_ipv4` from `lib/ipv4_validator.sh`), `payload_builder.sh`, `ipv4_validator.sh`.
 - `api_request` resets `HTTP_CODE`/`BODY` each call and logs curl failures; callers must
   propagate failures (`|| return 1` / `|| exit 1`), never rely on `set -e` inside `$(…)`.

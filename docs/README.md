@@ -20,14 +20,14 @@ Your Nginx Proxy Manager access list is now updated with new deny rules and full
 2. **Validate**—rejects malformed or invalid IPs (strict IPv4 format + octet range check)
 3. **Deduplicate & store**—inserts only new IPs into `blocklist.db` (UTC creation time + first log line); revoked entries are never reactivated
 4. **Apply**—adds active (non-revoked) IPs as `deny` rules to Nginx Proxy Manager access list
-5. **Backup**—saves full access list state as JSON before Apply mutations, and copies `blocklist.db` into `blocklist_backups/` (last 30 copies) when a row is inserted or revoked
+5. **Backup**—saves full access list state as JSON before Apply mutations, and copies `blocklist.db` into `blocklist_backups/` (last 30 copies) after it changes; a failed copy is retried by the next Scrape or revoke
 6. **Safeties**—deny rules are placed before allow rules, allow-all is preserved, HTTP errors are caught explicitly, and rollback is available
 
 ## File reference
 
 | File | Purpose |
 |------|----------|
-| `bin/logs_reader_access_list.sh` | Extract unique IPs and first matching log lines from Docker logs; insert new ones into `blocklist.db` and back up DB on change |
+| `bin/logs_reader_access_list.sh` | Extract unique IPs and first matching log lines from Docker logs; insert new ones into `blocklist.db` and back up the DB if it has no up-to-date copy |
 | `bin/ngnix.sh` | Update Nginx Proxy Manager access list with deny rules for all active IPs in `blocklist.db` |
 | `bin/main.sh` | Orchestrator: runs log extract, then access-list update; logs status to `pipeline_status.log` |
 | `bin/rollback_access_list.sh` | Restore access list to a previous backup; saves safety snapshot before restoring |
@@ -146,11 +146,11 @@ bash bin/import_blocklist.sh
 ### Cutover (from `client_ips.txt` to `blocklist.db`)
 
 1. Pause the cron schedule.
-2. Record the current Dry Run output: `bash bin/ngnix.sh --dry-run`.
+2. Record the current Dry Run payload, stdout only: `bash bin/ngnix.sh --dry-run > "$HOME/dry_run_before.json"`.
 3. Save a copy of `client_ips.txt` outside the repo.
 4. Pull/merge the SQLite changes.
 5. Run `bash bin/import_blocklist.sh` and verify the reported counts match.
-6. Run `bash bin/ngnix.sh --dry-run` again and confirm the planned Deny Rules match step 2.
+6. Run `bash bin/ngnix.sh --dry-run > "$HOME/dry_run_after.json"` and confirm `diff "$HOME/dry_run_before.json" "$HOME/dry_run_after.json"` prints nothing. Do not compare stderr: its IP list is now sorted by IP.
 7. Resume the cron schedule and inspect `tail -n 20 pipeline_status.log`.
 8. Only after verifying live operation, untrack the old `client_ips.txt` (`git rm --cached client_ips.txt`).
 
@@ -159,13 +159,18 @@ bash bin/import_blocklist.sh
 To revert without losing IPs added after cutover:
 
 1. Pause the cron schedule.
-2. Export active IPs from `blocklist.db`:
+2. Export active IPs from `blocklist.db` into a private directory outside the repo (the database holds log lines, so avoid shared paths like `/tmp`):
    ```bash
-   sqlite3 blocklist.db "SELECT ip FROM blocklist WHERE revoked_at = '' ORDER BY ip;" > /tmp/active_ips_export.txt
+   mkdir -m 700 "$HOME/blocklist-wayback"
+   sqlite3 blocklist.db "SELECT ip FROM blocklist WHERE revoked_at = '' ORDER BY ip;" > "$HOME/blocklist-wayback/active_ips_export.txt"
    ```
-3. Revert the repo checkout to the pre-SQLite commit.
-4. Restore `client_ips.txt` from the export (`cp /tmp/active_ips_export.txt client_ips.txt`).
-5. Resume the cron schedule.
+3. Move the database, any `blocklist.db-*` sidecars, and the copies out of the repo. Reverting also reverts `.gitignore`, and a leftover `blocklist.db` blocks a later import:
+   ```bash
+   mv blocklist.db* blocklist_backups "$HOME/blocklist-wayback/"
+   ```
+4. Revert the repo checkout to the pre-SQLite commit.
+5. Restore `client_ips.txt` from the export (`cp "$HOME/blocklist-wayback/active_ips_export.txt" client_ips.txt`).
+6. Resume the cron schedule.
 
 ### Testing & local files
 
@@ -175,7 +180,7 @@ Test extraction against a local log file instead of Docker:
 bash bin/logs_reader_access_list.sh ./path/to/my_logs.txt
 ```
 
-This prints extracted IPs to stdout and inserts any new ones into `blocklist.db` (creating a backup in `blocklist_backups/` only when at least one row is inserted).
+This prints extracted IPs to stdout and inserts any new ones into `blocklist.db` (creating a backup in `blocklist_backups/` if no copy is as new as the database).
 
 ### Rollback & recovery
 
@@ -228,7 +233,7 @@ Or every 30 minutes:
 - **Blocklist grows (append-only)**: `blocklist.db` rows are never deleted. Removing a false positive takes two manual steps: run `bash bin/revoke_ip.sh <ipv4>` **and** delete the rule in the NPM UI. Rollback alone does not unblock — the next run re-adds any deny whose IP is still active.
 - **Script names**: `bin/main.sh` gracefully handles both `nignix.sh` and `ngnix.sh` naming for compatibility.
 - **Allow-all rule**: Scripts automatically preserve an `allow all` rule in the access list to prevent lockout.
-- **Status log**: `bin/main.sh`, `bin/ngnix.sh` and `bin/rollback_access_list.sh` write timestamped events (including curl/HTTP failures) to `pipeline_status.log` for monitoring.
+- **Status log**: `bin/main.sh`, `bin/ngnix.sh`, `bin/rollback_access_list.sh` and `bin/revoke_ip.sh` write timestamped events (including curl/HTTP failures) to `pipeline_status.log` for monitoring.
 - **Timeouts**: NPM requests use a 10s connect / 30s total timeout; override with `NPM_CONNECT_TIMEOUT` / `NPM_MAX_TIME`.
 - **Dry-run**: Use `bin/ngnix.sh --dry-run` to preview changes before applying them to your access list.
 - **Strict error handling**: All scripts fail on unset variables, pipeline errors (`set -Eeuo pipefail`), and catch API HTTP errors (4xx/5xx) explicitly.
