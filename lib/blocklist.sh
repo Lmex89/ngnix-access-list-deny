@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# lib/blocklist.sh - Single owner of Blocklist file operations
+# lib/blocklist.sh - Single owner of Blocklist appends/writes
 # Sourced by logs_reader_access_list.sh (Scrape)
 #
 # Respects the append-only invariant (ADR-0001): existing lines (including
@@ -15,6 +15,7 @@ _blocklist_read_error() {
 # Append only new entries to a Blocklist file, ensuring each entry starts on
 # its own line even when the file lacks a trailing newline.
 # Usage: append_blocklist_ips <blocklist_file> [ip ...]
+# Callers must pass unique IPs.
 # Returns 0 on success, 1 on read/write failure.
 append_blocklist_ips() {
   local blocklist_file="${1:-}"
@@ -36,22 +37,13 @@ append_blocklist_ips() {
     return 1
   fi
 
-  local ip grep_exit last_char
+  local ip grep_exit newline_count
   local new_ips=()
   for ip in "$@"; do
     grep_exit=0
     grep -Fxq -- "$ip" "$blocklist_file" || grep_exit=$?
     if [[ "$grep_exit" -eq 1 ]]; then
-      local seen=false existing_new
-      for existing_new in "${new_ips[@]}"; do
-        if [[ "$existing_new" == "$ip" ]]; then
-          seen=true
-          break
-        fi
-      done
-      if [[ "$seen" == false ]]; then
-        new_ips+=("$ip")
-      fi
+      new_ips+=("$ip")
     elif [[ "$grep_exit" -gt 1 ]]; then
       _blocklist_read_error "$blocklist_file"
       return 1
@@ -64,11 +56,15 @@ append_blocklist_ips() {
 
   local payload=""
   if [[ -s "$blocklist_file" ]]; then
-    last_char=$(tail -c 1 "$blocklist_file") || {
+    # Count newlines: $(...) drops a NUL last byte. pipefail keeps tail failures.
+    newline_count=$(
+      set -o pipefail
+      tail -c 1 "$blocklist_file" | wc -l
+    ) || {
       _blocklist_read_error "$blocklist_file"
       return 1
     }
-    if [[ -n "$last_char" ]]; then
+    if [[ "$newline_count" -eq 0 ]]; then
       payload=$'\n'
     fi
   fi

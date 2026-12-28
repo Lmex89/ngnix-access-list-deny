@@ -16,7 +16,7 @@ source "$REPO_ROOT/lib/ipv4_validator.sh"
 # Dependency checks
 # ---------------------------------------------------------------------------
 check_dependencies() {
-  local deps=("grep" "sed" "sort" "tail")
+  local deps=("grep" "sed" "sort" "tail" "wc")
   if [[ $# -eq 0 ]]; then
     deps+=("docker")
   fi
@@ -140,6 +140,7 @@ main() {
   done
 
   if [[ ${#extracted_ips[@]} -eq 0 ]]; then
+    # No IPs: still create a missing Blocklist and fail if it is not a readable regular file.
     append_blocklist_ips "$IP_FILE" || return 1
     echo "No valid client IPs found." >&2
     exit 0
