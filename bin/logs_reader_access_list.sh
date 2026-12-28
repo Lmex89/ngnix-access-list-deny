@@ -66,24 +66,15 @@ fetch_from_docker() {
     return 1
   fi
 
-  if [[ -n "$grep_output" ]]; then
-    (
-      set -o pipefail
-      printf '%s\n' "$grep_output" | tail -n "${LINES_TO_READ}" >"$OUTPUT_FILE"
-    ) || {
-      echo "Error: Failed to write logs to $OUTPUT_FILE" >&2
-      return 1
-    }
-    cat "$OUTPUT_FILE" || {
-      echo "Error: Failed to read logs from $OUTPUT_FILE" >&2
-      return 1
-    }
-  else
-    : >"$OUTPUT_FILE" || {
-      echo "Error: Failed to write logs to $OUTPUT_FILE" >&2
-      return 1
-    }
-  fi
+  # "||", not "if !": bash does not negate a failed redirection on a { } group.
+  { [[ -z "$grep_output" ]] || printf '%s\n' "$grep_output" | tail -n "${LINES_TO_READ}"; } >"$OUTPUT_FILE" || {
+    echo "Error: Failed to write logs to $OUTPUT_FILE" >&2
+    return 1
+  }
+  cat "$OUTPUT_FILE" || {
+    echo "Error: Failed to read logs from $OUTPUT_FILE" >&2
+    return 1
+  }
 }
 
 fetch_from_file() {
@@ -92,7 +83,7 @@ fetch_from_file() {
     echo "Log file not found: $fixture_file" >&2
     return 1
   fi
-  cat "$fixture_file" 2>/dev/null || {
+  cat "$fixture_file" || {
     echo "Error: Failed to read log file: $fixture_file" >&2
     return 1
   }
@@ -127,15 +118,15 @@ main() {
   local candidates_file
   candidates_file=$(mktemp) || {
     echo "Error: Failed to create temporary file" >&2
-    exit 1
+    return 1
   }
   # shellcheck disable=SC2064
   trap "rm -f '$candidates_file'" EXIT
 
-  "$fetch_adapter" "$@" >"$candidates_file" || exit 1
+  "$fetch_adapter" "$@" >"$candidates_file" || return 1
 
   local extracted_output
-  extracted_output=$(extract_client_ips <"$candidates_file") || exit 1
+  extracted_output=$(extract_client_ips <"$candidates_file") || return 1
 
   local extracted_ips=()
   if [[ -n "$extracted_output" ]]; then

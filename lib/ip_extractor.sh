@@ -36,8 +36,7 @@ extract_client_ips() {
   }
 
   local ip
-  while IFS= read -r ip || [[ -n "$ip" ]]; do
-    [[ -z "$ip" ]] && continue
+  while IFS= read -r ip; do
     if validate_ipv4 "$ip"; then
       printf '%s\n' "$ip" || return 1
     else
