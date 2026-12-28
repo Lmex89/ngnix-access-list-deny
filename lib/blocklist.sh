@@ -1,15 +1,70 @@
 #!/usr/bin/env bash
-# lib/blocklist.sh - Single owner of Blocklist appends/writes
-# Sourced by logs_reader_access_list.sh (Scrape)
+# lib/blocklist.sh - Single owner of Blocklist reads, validation, and appends
+# Sourced by logs_reader_access_list.sh (Scrape) and ngnix.sh (Apply)
 #
 # Respects the append-only invariant (ADR-0001): existing lines (including
 # malformed lines) are never rewritten or deleted.
-# Dependencies: none (does not need lib/env.sh). Never calls exit.
+# Dependencies: validate_ipv4 from lib/ipv4_validator.sh (callers source both).
+# Never calls exit.
 
 # Report a Blocklist read failure and return 1.
 _blocklist_read_error() {
   echo "Error: Failed to read blocklist file: $1" >&2
   return 1
+}
+
+# Report a Blocklist output-file write failure and return 1.
+_blocklist_write_error() {
+  echo "Error: Failed to write $1: $2" >&2
+  return 1
+}
+
+# Read a Blocklist file and split it into valid Client IPs and Malformed Lines.
+# Usage: read_blocklist <blocklist_file> <valid_ips_file> <malformed_file>
+# Empty lines are skipped silently. Malformed lines (CRLF remnants, bare CR,
+# whitespace, garbage) are written raw to <malformed_file> so callers decide
+# how to warn/log them. The Blocklist itself is never modified (ADR-0001).
+# Returns 0 on success, 1 on read/write failure.
+read_blocklist() {
+  local blocklist_file="${1:-}"
+  local valid_ips_file="${2:-}"
+  local malformed_file="${3:-}"
+  if [[ -z "$blocklist_file" || -z "$valid_ips_file" || -z "$malformed_file" ]]; then
+    echo "Error: blocklist_file, valid_ips_file, and malformed_file are required" >&2
+    return 1
+  fi
+  if [[ ! -f "$blocklist_file" || ! -r "$blocklist_file" ]]; then
+    _blocklist_read_error "$blocklist_file"
+    return 1
+  fi
+  : >"$valid_ips_file" || {
+    _blocklist_write_error "valid IPs file" "$valid_ips_file"
+    return 1
+  }
+  : >"$malformed_file" || {
+    _blocklist_write_error "malformed lines file" "$malformed_file"
+    return 1
+  }
+
+  local line
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ -z "$line" ]] && continue
+    if validate_ipv4 "$line"; then
+      printf '%s\n' "$line" >>"$valid_ips_file" || {
+        _blocklist_write_error "valid IPs file" "$valid_ips_file"
+        return 1
+      }
+    else
+      printf '%s\n' "$line" >>"$malformed_file" || {
+        _blocklist_write_error "malformed lines file" "$malformed_file"
+        return 1
+      }
+    fi
+  done <"$blocklist_file" || {
+    _blocklist_read_error "$blocklist_file"
+    return 1
+  }
+  return 0
 }
 
 # Append only new entries to a Blocklist file, ensuring each entry starts on

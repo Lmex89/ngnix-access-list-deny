@@ -12,6 +12,7 @@ source "$REPO_ROOT/lib/backup_naming.sh"
 source "$REPO_ROOT/lib/npm_client.sh"
 source "$REPO_ROOT/lib/payload_builder.sh"
 source "$REPO_ROOT/lib/ipv4_validator.sh"
+source "$REPO_ROOT/lib/blocklist.sh"
 init_env "$REPO_ROOT" NPM_URL NPM_EMAIL NPM_PASSWORD ACCESS_LIST_ID
 
 # ---------------------------------------------------------------------------
@@ -72,7 +73,7 @@ main() {
     exit 1
   fi
 
-  local deny_rules_file valid_ips_file current_deny_file
+  local deny_rules_file valid_ips_file malformed_file current_deny_file
   deny_rules_file=$(mktemp) || {
     echo "ERROR: Failed to create temporary file" >&2
     log_status "ERROR: Failed to create temporary file"
@@ -84,33 +85,46 @@ main() {
     log_status "ERROR: Failed to create temporary file"
     exit 1
   }
-  current_deny_file=$(mktemp) || {
+  malformed_file=$(mktemp) || {
     rm -f "$deny_rules_file" "$valid_ips_file"
     echo "ERROR: Failed to create temporary file" >&2
     log_status "ERROR: Failed to create temporary file"
     exit 1
   }
+  current_deny_file=$(mktemp) || {
+    rm -f "$deny_rules_file" "$valid_ips_file" "$malformed_file"
+    echo "ERROR: Failed to create temporary file" >&2
+    log_status "ERROR: Failed to create temporary file"
+    exit 1
+  }
   # shellcheck disable=SC2064
-  trap "rm -f '$deny_rules_file' '$valid_ips_file' '$current_deny_file'" EXIT
+  trap "rm -f '$deny_rules_file' '$valid_ips_file' '$malformed_file' '$current_deny_file'" EXIT
   printf '%s\n' "$CURRENT_DENY_IPS_JSON" >"$current_deny_file" || {
     echo "ERROR: Failed to write temporary deny IP file" >&2
     log_status "ERROR: Failed to write temporary deny IP file"
     exit 1
   }
 
-  # Validate each Blocklist line at the trust boundary; malformed lines are
-  # rejected loudly and never deleted from the Blocklist (ADR-0001).
-  filter_valid_ips "$IP_FILE" "$valid_ips_file" || {
-    echo "ERROR: Failed to read IP file at $IP_FILE" >&2
-    log_status "ERROR: Failed to read IP file at $IP_FILE"
+  # Read and validate each Blocklist line through the Blocklist module;
+  # malformed lines are rejected loudly and never deleted (ADR-0001).
+  read_blocklist "$IP_FILE" "$valid_ips_file" "$malformed_file" || {
+    echo "ERROR: Failed to read or process IP file at $IP_FILE" >&2
+    log_status "ERROR: Failed to read or process IP file at $IP_FILE"
     exit 1
   }
-  if [[ ${#MALFORMED_LINES[@]} -gt 0 ]]; then
-    local malformed
-    log_status "WARNING: ${#MALFORMED_LINES[@]} malformed line(s) rejected in $IP_FILE"
-    for malformed in "${MALFORMED_LINES[@]}"; do
+  if [[ -s "$malformed_file" ]]; then
+    local malformed_count malformed
+    malformed_count=$(wc -l <"$malformed_file") || {
+      echo "ERROR: Failed to count malformed lines in $IP_FILE" >&2
+      log_status "ERROR: Failed to count malformed lines in $IP_FILE"
+      exit 1
+    }
+    malformed_count="${malformed_count//[[:space:]]/}"
+    log_status "WARNING: ${malformed_count} malformed line(s) rejected in $IP_FILE"
+    while IFS= read -r malformed || [[ -n "$malformed" ]]; do
+      echo "WARNING: Rejecting malformed line in $IP_FILE: '${malformed//$'\r'/\\r}'" >&2
       log_status "WARNING: Rejected malformed line: '${malformed//$'\r'/\\r}'"
-    done
+    done <"$malformed_file"
   fi
 
   # Build deny rules from validated IPs, excluding already-existing denies.

@@ -1905,5 +1905,134 @@ echo "missing_put=$?"
         self.assertEqual(list(self.dir.glob("*.json")), [])
 
 
+class BlocklistReadTest(unittest.TestCase):
+    """lib/blocklist.sh read_blocklist contract, driven directly through bash."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.dir = Path(self.temp.name)
+
+    def run_bash(self, script, *, strict=True):
+        mode = "set -Eeuo pipefail" if strict else "set -u"
+        return subprocess.run(
+            [
+                "bash",
+                "-c",
+                f"{mode}\nsource '{REPO_ROOT}/lib/ipv4_validator.sh'\n"
+                f"source '{REPO_ROOT}/lib/blocklist.sh'\n{script}",
+            ],
+            capture_output=True, text=True, timeout=10,
+        )
+
+    def test_read_blocklist_separates_valid_and_malformed_without_globals_or_warnings(self):
+        blocklist = self.dir / "client_ips.txt"
+        valid_out = self.dir / "valid.txt"
+        malformed_out = self.dir / "malformed.txt"
+        raw = b"198.51.100.1\n\n10.0.0.1\r\n\r\n   \ngarbage\n203.0.113.9"
+        blocklist.write_bytes(raw)
+
+        result = self.run_bash(
+            f"""read_blocklist '{blocklist}' '{valid_out}' '{malformed_out}'
+printf 'has_global=%s\n' "${{MALFORMED_LINES+yes}}"
+"""
+        )
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertEqual(result.stderr, "")
+        self.assertEqual(result.stdout.strip(), "has_global=")
+        self.assertEqual(valid_out.read_bytes(), b"198.51.100.1\n203.0.113.9\n")
+        self.assertEqual(malformed_out.read_bytes(), b"10.0.0.1\r\n\r\n   \ngarbage\n")
+        self.assertEqual(blocklist.read_bytes(), raw)
+
+    def test_read_blocklist_returns_error_on_invalid_paths_and_args(self):
+        blocklist = self.dir / "client_ips.txt"
+        blocklist.write_text("198.51.100.1\n")
+        missing = self.dir / "missing.txt"
+        valid_out = self.dir / "valid.txt"
+        malformed_out = self.dir / "malformed.txt"
+        missing_dir_out = self.dir / "no-such-dir" / "out.txt"
+
+        result = self.run_bash(
+            f"""read_blocklist '' '{valid_out}' '{malformed_out}'
+echo "empty_arg=$?"
+read_blocklist '{missing}' '{valid_out}' '{malformed_out}'
+echo "missing=$?"
+read_blocklist '{self.dir}' '{valid_out}' '{malformed_out}'
+echo "dir=$?"
+read_blocklist '{blocklist}' '{missing_dir_out}' '{malformed_out}'
+echo "bad_valid_out=$?"
+read_blocklist '{blocklist}' '{valid_out}' '{missing_dir_out}'
+echo "bad_malformed_out=$?"
+""",
+            strict=False,
+        )
+        self.assertEqual(
+            result.stdout.strip().splitlines(),
+            ["empty_arg=1", "missing=1", "dir=1", "bad_valid_out=1", "bad_malformed_out=1"],
+            msg=result.stderr,
+        )
+
+    def test_read_blocklist_returns_error_on_unreadable_file(self):
+        if os.geteuid() == 0:
+            self.skipTest("chmod 0200 does not block reads as root")
+        blocklist = self.dir / "client_ips.txt"
+        blocklist.write_text("198.51.100.1\n")
+        blocklist.chmod(0o200)
+        self.addCleanup(lambda: blocklist.chmod(0o644) if blocklist.exists() else None)
+        valid_out = self.dir / "valid.txt"
+        malformed_out = self.dir / "malformed.txt"
+
+        result = self.run_bash(
+            f"read_blocklist '{blocklist}' '{valid_out}' '{malformed_out}'",
+            strict=False,
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Failed to read blocklist", result.stderr)
+
+    def test_read_blocklist_preserves_binary_malformed_line_bytes(self):
+        blocklist = self.dir / "client_ips.txt"
+        valid_out = self.dir / "valid.txt"
+        malformed_out = self.dir / "malformed.txt"
+        raw = b"198.51.100.1\ngarbage\n\xff\r\n203.0.113.7\n"
+        blocklist.write_bytes(raw)
+
+        result = self.run_bash(
+            f"read_blocklist '{blocklist}' '{valid_out}' '{malformed_out}'"
+        )
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertEqual(valid_out.read_bytes(), b"198.51.100.1\n203.0.113.7\n")
+        self.assertEqual(malformed_out.read_bytes(), b"garbage\n\xff\r\n")
+        self.assertEqual(blocklist.read_bytes(), raw)
+
+
+class Ipv4ValidatorTest(unittest.TestCase):
+    """lib/ipv4_validator.sh validates IPv4 strings only and performs no file I/O."""
+
+    def run_bash(self, script):
+        return subprocess.run(
+            ["bash", "-c", f"set -Eeuo pipefail\nsource '{REPO_ROOT}/lib/ipv4_validator.sh'\n{script}"],
+            capture_output=True, text=True, timeout=10,
+        )
+
+    def test_validate_ipv4_checks_address_syntax_and_octet_range(self):
+        result = self.run_bash(
+            """for addr in 0.0.0.0 198.51.100.1 255.255.255.255; do
+  validate_ipv4 "$addr" || { echo "expected valid: $addr" >&2; exit 1; }
+done
+for bad in '' 'not-an-ip' '1.2.3' '256.0.0.1' $'198.51.100.1\\r' ' 198.51.100.1 '; do
+  if validate_ipv4 "$bad"; then echo "expected invalid: $bad" >&2; exit 1; fi
+done
+"""
+        )
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+
+    def test_validator_does_not_expose_file_filtering(self):
+        result = self.run_bash(
+            "if declare -F filter_valid_ips >/dev/null; then echo 'still_defined'; else echo 'removed'; fi"
+        )
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertEqual(result.stdout.strip(), "removed")
+
+
 if __name__ == "__main__":
     unittest.main()
