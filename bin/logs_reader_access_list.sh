@@ -11,12 +11,13 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 source "$REPO_ROOT/lib/env.sh"
 source "$REPO_ROOT/lib/blocklist.sh"
 source "$REPO_ROOT/lib/ipv4_validator.sh"
+source "$REPO_ROOT/lib/ip_extractor.sh"
 
 # ---------------------------------------------------------------------------
 # Dependency checks
 # ---------------------------------------------------------------------------
 check_dependencies() {
-  local deps=("grep" "sed" "sort" "tail" "wc")
+  local deps=("cat" "grep" "mktemp" "sed" "sort" "tail" "wc")
   if [[ $# -eq 0 ]]; then
     deps+=("docker")
   fi
@@ -41,8 +42,9 @@ print_usage() {
 
 # ---------------------------------------------------------------------------
 # Fetch adapters
-# Each adapter prints the path of the log file to scan on stdout and returns 1
-# on a genuine fetch failure. "No matches" is empty input, not a failure.
+# Each adapter writes candidate log lines to stdout (zero matches = empty output
+# and return 0) and returns 1 on a genuine fetch or read failure.
+# Every command checks its own status; never rely on errexit under ||.
 # ---------------------------------------------------------------------------
 fetch_from_docker() {
   # docker exec exits 1 both for "container missing/stopped" and for "grep found
@@ -69,7 +71,10 @@ fetch_from_docker() {
     echo "Error: Failed to write logs to $OUTPUT_FILE" >&2
     return 1
   }
-  echo "$OUTPUT_FILE"
+  cat "$OUTPUT_FILE" || {
+    echo "Error: Failed to read logs from $OUTPUT_FILE" >&2
+    return 1
+  }
 }
 
 fetch_from_file() {
@@ -78,7 +83,10 @@ fetch_from_file() {
     echo "Log file not found: $fixture_file" >&2
     return 1
   fi
-  echo "$fixture_file"
+  cat "$fixture_file" || {
+    echo "Error: Failed to read log file: $fixture_file" >&2
+    return 1
+  }
 }
 
 # ---------------------------------------------------------------------------
@@ -92,7 +100,6 @@ main() {
     exit 0
   fi
 
-  local input_file
   local fetch_adapter
 
   if [[ $# -gt 0 ]]; then
@@ -108,36 +115,23 @@ main() {
     fetch_adapter=fetch_from_docker
   fi
 
-  input_file=$("$fetch_adapter" "$@") || exit 1
-
-  local grep_matches grep_exit=0
-  grep_matches=$(grep -oE '\[Client [0-9]{1,3}(\.[0-9]{1,3}){3}\]' "$input_file") || grep_exit=$?
-  # grep exit 1 = no matches (empty input); anything above 1 is a read failure.
-  if [[ $grep_exit -gt 1 ]]; then
-    echo "Error: Failed to read log file: $input_file" >&2
+  local candidates_file
+  candidates_file=$(mktemp) || {
+    echo "Error: Failed to create temporary file" >&2
     return 1
-  fi
+  }
+  # shellcheck disable=SC2064
+  trap "rm -f '$candidates_file'" EXIT
 
-  local raw_ips=()
-  if [[ -n "$grep_matches" ]]; then
-    # A checked assignment: process substitution would discard the exit status.
-    local unique_ips
-    unique_ips=$(printf '%s\n' "$grep_matches" | sed -E 's/^\[Client (.*)\]$/\1/' | sort -u) || {
-      echo "Error: Failed to extract client IPs from $input_file" >&2
-      return 1
-    }
-    mapfile -t raw_ips <<<"$unique_ips"
-  fi
+  "$fetch_adapter" "$@" >"$candidates_file" || return 1
 
-  # Sanitize: reject any value that is not a valid IPv4 address.
+  local extracted_output
+  extracted_output=$(extract_client_ips <"$candidates_file") || return 1
+
   local extracted_ips=()
-  for ip in "${raw_ips[@]}"; do
-    if validate_ipv4 "$ip"; then
-      extracted_ips+=("$ip")
-    else
-      echo "Warning: Skipping malformed IP: $ip" >&2
-    fi
-  done
+  if [[ -n "$extracted_output" ]]; then
+    mapfile -t extracted_ips <<<"$extracted_output"
+  fi
 
   if [[ ${#extracted_ips[@]} -eq 0 ]]; then
     # No IPs: still create a missing Blocklist and fail if it is not a readable regular file.
