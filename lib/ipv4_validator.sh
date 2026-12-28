@@ -19,7 +19,8 @@ validate_ipv4() {
   # shellcheck disable=SC2206
   local octets=($ip)
   for octet in "${octets[@]}"; do
-    if ((octet > 255)); then
+    # A leading zero is rejected first: bash arithmetic would read it as octal.
+    if [[ "$octet" == 0?* ]] || ((octet > 255)); then
       return 1
     fi
   done

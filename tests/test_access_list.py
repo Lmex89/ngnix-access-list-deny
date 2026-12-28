@@ -2041,6 +2041,19 @@ done
         )
         self.assertEqual(result.returncode, 0, msg=result.stderr)
 
+    def test_validate_ipv4_rejects_leading_zero_octets_without_bash_errors(self):
+        result = self.run_bash(
+            """for addr in 0.0.0.0 10.0.0.1; do
+  validate_ipv4 "$addr" || { echo "expected valid: $addr" >&2; exit 1; }
+done
+for bad in 08.09.1.1 008.1.1.1 010.1.1.1; do
+  if validate_ipv4 "$bad"; then echo "expected invalid: $bad" >&2; exit 1; fi
+done
+"""
+        )
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertEqual(result.stderr, "")
+
     def test_validator_does_not_expose_file_filtering(self):
         result = self.run_bash(
             "if declare -F filter_valid_ips >/dev/null; then echo 'still_defined'; else echo 'removed'; fi"
