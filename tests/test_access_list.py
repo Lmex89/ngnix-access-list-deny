@@ -1285,6 +1285,89 @@ class ScrapeTest(unittest.TestCase):
         self.assertIn("Failed to read log file", result.stderr)
         self.assertNotIn("No valid client IPs found", result.stderr)
 
+    # --- Issue #46: Scrape appends via Blocklist module without corruption ---
+
+    def test_scrape_appends_cleanly_when_blocklist_has_no_trailing_newline(self):
+        ip_file = self.directory / "client_ips.txt"
+        ip_file.write_bytes(b"203.0.113.5")
+
+        fixture = self.directory / "fixture.log"
+        fixture.write_text("[Client 198.51.100.2] denied\n")
+
+        result = self.run_scrape(str(fixture))
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertEqual(ip_file.read_bytes(), b"203.0.113.5\n198.51.100.2\n")
+
+    def test_scrape_preserves_existing_and_malformed_lines_when_appending(self):
+        ip_file = self.directory / "client_ips.txt"
+        original = b"203.0.113.5\r\nnot-an-ip\n198.51.100.1\n  192.0.2.7\n203.0.113.9"
+        ip_file.write_bytes(original)
+
+        fixture = self.directory / "fixture.log"
+        fixture.write_text(
+            "[Client 198.51.100.1] already present\n"
+            "[Client 203.0.113.9] already present on line without newline\n"
+            "[Client 198.51.100.2] new\n"
+        )
+
+        result = self.run_scrape(str(fixture))
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertEqual(ip_file.read_bytes(), original + b"\n198.51.100.2\n")
+
+    def test_scrape_unreadable_blocklist_fails(self):
+        if os.geteuid() == 0:
+            self.skipTest("chmod 0200 does not block reads as root")
+        ip_file = self.directory / "client_ips.txt"
+        ip_file.write_text("203.0.113.5\n")
+        ip_file.chmod(0o200)
+        self.addCleanup(lambda: ip_file.chmod(0o644) if ip_file.exists() else None)
+
+        fixture = self.directory / "fixture.log"
+        fixture.write_text("[Client 203.0.113.5] already listed\n")
+
+        result = self.run_scrape(str(fixture))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Failed to read blocklist", result.stderr)
+        self.assertNotIn("No valid client IPs found", result.stderr)
+
+    def test_scrape_unwritable_blocklist_fails(self):
+        if os.geteuid() == 0:
+            self.skipTest("chmod 0444 does not block writes as root")
+        ip_file = self.directory / "client_ips.txt"
+        ip_file.write_bytes(b"203.0.113.5")
+        ip_file.chmod(0o444)
+        self.addCleanup(lambda: ip_file.chmod(0o644) if ip_file.exists() else None)
+
+        fixture = self.directory / "fixture.log"
+        fixture.write_text("[Client 198.51.100.2] new\n")
+
+        result = self.run_scrape(str(fixture))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Failed to write to blocklist", result.stderr)
+        self.assertEqual(ip_file.read_bytes(), b"203.0.113.5")
+
+    def test_scrape_blocklist_is_directory_fails(self):
+        (self.directory / "client_ips.txt").mkdir()
+
+        fixture = self.directory / "fixture.log"
+        fixture.write_text("[Client 198.51.100.2] new\n")
+
+        result = self.run_scrape(str(fixture))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Failed to read blocklist", result.stderr)
+        self.assertNotIn("No valid client IPs found", result.stderr)
+
+    def test_scrape_blocklist_is_directory_fails_even_with_zero_matches(self):
+        (self.directory / "client_ips.txt").mkdir()
+
+        fixture = self.directory / "fixture.log"
+        fixture.write_text("no matching client lines\n")
+
+        result = self.run_scrape(str(fixture))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Failed to read blocklist", result.stderr)
+        self.assertNotIn("No valid client IPs found", result.stderr)
+
 
 class ConfigLoaderTest(unittest.TestCase):
     """Tests for lib/env.sh edge cases."""
@@ -1797,6 +1880,61 @@ echo "missing_put=$?"
         self.assertIn("put_access_list is not defined", result.stderr)
         self.assertFalse((self.dir / ".apply_pending_7").exists())
         self.assertEqual(list(self.dir.glob("*.json")), [])
+
+
+class BlocklistModuleTest(unittest.TestCase):
+    """Direct seam tests for lib/blocklist.sh."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.dir = Path(self.temp.name)
+        setup_sandbox(self.dir)
+
+    def run_bash(self, body, strict=True):
+        flags = "set -Eeuo pipefail\n" if strict else "set -u\n"
+        return subprocess.run(
+            ["bash", "-c", f'{flags}source "{self.dir}/lib/blocklist.sh"\n{body}'],
+            capture_output=True, text=True, timeout=10,
+        )
+
+    def test_no_new_ips_leaves_file_untouched_without_trailing_newline(self):
+        ip_file = self.dir / "client_ips.txt"
+        ip_file.write_bytes(b"203.0.113.5")
+
+        result = self.run_bash(f"append_blocklist_ips '{ip_file}' 203.0.113.5")
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertEqual(ip_file.read_bytes(), b"203.0.113.5")
+
+    def test_duplicate_arguments_are_appended_once(self):
+        ip_file = self.dir / "client_ips.txt"
+        ip_file.write_bytes(b"203.0.113.5\n")
+
+        result = self.run_bash(
+            f"append_blocklist_ips '{ip_file}' 198.51.100.2 198.51.100.2 192.0.2.9 198.51.100.2"
+        )
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertEqual(ip_file.read_bytes(), b"203.0.113.5\n198.51.100.2\n192.0.2.9\n")
+
+    def test_errors_return_nonzero_without_exiting_parent_shell(self):
+        subdir = self.dir / "is_a_dir"
+        subdir.mkdir()
+        result = self.run_bash(
+            f"""append_blocklist_ips "" 198.51.100.2
+echo "empty_path=$?"
+append_blocklist_ips '{self.dir}/missing/client_ips.txt' 198.51.100.2
+echo "missing_dir=$?"
+append_blocklist_ips '{subdir}' 198.51.100.2
+echo "is_dir=$?"
+""",
+            strict=False,
+        )
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertEqual(
+            result.stdout.strip().splitlines(),
+            ["empty_path=1", "missing_dir=1", "is_dir=1"],
+            msg=result.stderr,
+        )
 
 
 if __name__ == "__main__":
