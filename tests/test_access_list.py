@@ -1127,6 +1127,21 @@ class ScrapeTest(unittest.TestCase):
         self.assertIn("10.0.0.1", ips)
         self.assertIn("10.0.0.2", ips)
 
+    def test_docker_adapter_respects_lines_to_read_limit(self):
+        (self.directory / ".env").write_text(
+            "DOCKER_CONTAINER_NAME=fake\n"
+            "DOCKER_CONTAINER_LOG=/var/log/fake.log\n"
+            "FILTER_PATTERN=denied\n"
+            "LINES_TO_READ=1\n"
+        )
+        result = self.run_scrape_with_fake_docker(
+            self.RUNNING,
+            "echo '[Client 10.0.0.1] denied'; echo '[Client 10.0.0.2] denied'; exit 0",
+        )
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertEqual((self.directory / "logs.txt").read_text(), "[Client 10.0.0.2] denied\n")
+        self.assertEqual((self.directory / "client_ips.txt").read_text().splitlines(), ["10.0.0.2"])
+
     def test_docker_failure_fails_loudly(self):
         # Container missing: inspect fails -> Scrape fails, distinct from no-match.
         result = self.run_scrape_with_fake_docker(
@@ -2032,6 +2047,57 @@ done
         )
         self.assertEqual(result.returncode, 0, msg=result.stderr)
         self.assertEqual(result.stdout.strip(), "removed")
+
+
+class IpExtractorTest(unittest.TestCase):
+    """lib/ip_extractor.sh extracts and validates Client IPs from log lines on stdin."""
+
+    def run_extractor(self, log_text, *, prefix="", suffix="", strict=True):
+        mode = "set -Eeuo pipefail" if strict else "set -u"
+        return subprocess.run(
+            [
+                "bash",
+                "-c",
+                f"{mode}\nsource '{REPO_ROOT}/lib/ipv4_validator.sh'\n"
+                f"source '{REPO_ROOT}/lib/ip_extractor.sh'\n{prefix}extract_client_ips{suffix}",
+            ],
+            input=log_text,
+            capture_output=True, text=True, timeout=10,
+        )
+
+    def test_extracts_unique_valid_client_ips_and_warns_on_malformed(self):
+        lines = (
+            "2026-01-01 normal line\n"
+            "[Client 203.0.113.5] denied\n"
+            "[Client 198.51.100.2] blocked [Client 203.0.113.5] again\n"
+            "[Client 999.999.999.999] malformed octet\n"
+            "[Client 10.0.0.1] denied\n"
+        )
+        result = self.run_extractor(lines)
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertEqual(result.stdout.splitlines(), ["10.0.0.1", "198.51.100.2", "203.0.113.5"])
+        self.assertIn("999.999.999.999", result.stderr)
+
+    def test_zero_matches_and_empty_input_succeed_silently(self):
+        for payload in ("", "no client ip here\nanother normal line\n"):
+            with self.subTest(payload=payload):
+                result = self.run_extractor(payload)
+                self.assertEqual(result.returncode, 0, msg=result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertEqual(result.stderr, "")
+
+    def test_extraction_failure_returns_nonzero_without_exiting_shell(self):
+        for failing_cmd in ("sort", "sed"):
+            with self.subTest(failing_cmd=failing_cmd):
+                result = self.run_extractor(
+                    "[Client 203.0.113.5] denied\n",
+                    prefix=f"{failing_cmd}() {{ return 2; }}\n",
+                    suffix="; printf 'rc=%d\\n' \"$?\"",
+                    strict=False,
+                )
+                self.assertEqual(result.returncode, 0, msg=result.stderr)
+                self.assertEqual(result.stdout, "rc=1\n")
+                self.assertIn("Failed to extract", result.stderr)
 
 
 if __name__ == "__main__":
