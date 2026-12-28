@@ -40,6 +40,13 @@ rules into a **live** Nginx Proxy Manager (NPM) access list. No build system; CI
 then `tests/test_access_list.py`. It fails early if `shellcheck`/`shfmt` are missing.
 CI runs the same script. `tests/test_lint.py` is run separately.
 
+Run the full suite once per change, not once per command: `scripts/lint.sh` already runs
+`tests/test_access_list.py`, and `tests/test_lint.py` runs `scripts/lint.sh`. While
+developing, run only the affected class (e.g.
+`python3 -m unittest tests.test_access_list.ScrapeTest`); before committing, run
+`bash scripts/lint.sh` once. Run `tests/test_lint.py` only when `scripts/lint.sh` changes.
+Do not re-run checks that already passed on the same code.
+
 Fixture mode still requires `.env` to exist (any `KEY=VALUE` content works) but needs no
 Docker variables and does not touch `logs.txt`; it **does** append new IPs to the repo's
 `client_ips.txt`, so use a temp copy of the repo when testing. Fixture lines look like
