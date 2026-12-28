@@ -62,8 +62,8 @@ Docker variables and does not touch `logs.txt`; it **does** append new IPs to th
   Extracts `[Client <ipv4>]`, validates octets, appends only new IPs. Zero matches is
   success (`grep` exit 1); only `grep` exit >1 is a failure. `FILTER_PATTERN` is embedded
   in single quotes inside `bash -c`, so it cannot contain a single quote.
-- Apply: auth `POST /tokens` → `GET access-lists/{id}?expand=clients,items` → validate
-  `client_ips.txt` via `filter_valid_ips` → build payload → compare with live → stop if equal
+- Apply: auth `POST /tokens` → `GET access-lists/{id}?expand=clients,items` → read and
+  validate `client_ips.txt` via `read_blocklist` (from `lib/blocklist.sh`) → build payload → compare with live → stop if equal
   and no pending marker → JSON backup → `PUT`. The marker `.apply_pending_<id>` exists from
   just before the `PUT` until it succeeds, forcing a re-send (NPM saves rules before reloading
   nginx). Normal runs no longer print the full JSON (Dry Run still does). Payload rebuilds
@@ -82,8 +82,9 @@ Docker variables and does not touch `logs.txt`; it **does** append new IPs to th
   `backup_naming.sh` (single backup naming, writing, selection, and shared
   `snapshot_and_write_access_list` step; explicit `backup_dir`/`access_list_id` inputs;
   depends on `env.sh`, and `snapshot_and_write_access_list` calls `put_access_list` from
-  `npm_client.sh`), `blocklist.sh` (append-only Blocklist writes used by Scrape; creates the
-  file if missing; no dependencies), `payload_builder.sh`, `ipv4_validator.sh`.
+  `npm_client.sh`), `blocklist.sh` (Blocklist reads, validation, and append-only writes used
+  by Apply and Scrape; creates the file if missing on append; depends on `validate_ipv4`
+  from `lib/ipv4_validator.sh`), `payload_builder.sh`, `ipv4_validator.sh`.
 - `api_request` resets `HTTP_CODE`/`BODY` each call and logs curl failures; callers must
   propagate failures (`|| return 1` / `|| exit 1`), never rely on `set -e` inside `$(…)`.
 - Scripts resolve `SCRIPT_DIR`/`REPO_ROOT` themselves, so cwd does not matter. Each loads
