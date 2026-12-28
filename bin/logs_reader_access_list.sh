@@ -9,13 +9,14 @@ trap 'echo "ERROR: $(basename "$0") failed at line $LINENO" >&2' ERR
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 source "$REPO_ROOT/lib/env.sh"
+source "$REPO_ROOT/lib/blocklist.sh"
 source "$REPO_ROOT/lib/ipv4_validator.sh"
 
 # ---------------------------------------------------------------------------
 # Dependency checks
 # ---------------------------------------------------------------------------
 check_dependencies() {
-  local deps=("grep" "sed" "sort" "tail")
+  local deps=("grep" "sed" "sort" "tail" "wc")
   if [[ $# -eq 0 ]]; then
     deps+=("docker")
   fi
@@ -109,10 +110,6 @@ main() {
 
   input_file=$("$fetch_adapter" "$@") || exit 1
 
-  if [[ ! -f "$IP_FILE" ]]; then
-    touch "$IP_FILE"
-  fi
-
   local grep_matches grep_exit=0
   grep_matches=$(grep -oE '\[Client [0-9]{1,3}(\.[0-9]{1,3}){3}\]' "$input_file") || grep_exit=$?
   # grep exit 1 = no matches (empty input); anything above 1 is a read failure.
@@ -143,15 +140,13 @@ main() {
   done
 
   if [[ ${#extracted_ips[@]} -eq 0 ]]; then
+    # No IPs: still create a missing Blocklist and fail if it is not a readable regular file.
+    append_blocklist_ips "$IP_FILE" || return 1
     echo "No valid client IPs found." >&2
     exit 0
   fi
 
-  for ip in "${extracted_ips[@]}"; do
-    if ! grep -Fxq -- "$ip" "$IP_FILE"; then
-      echo "$ip" >>"$IP_FILE"
-    fi
-  done
+  append_blocklist_ips "$IP_FILE" "${extracted_ips[@]}" || return 1
 
   printf '%s\n' "${extracted_ips[@]}"
 }
