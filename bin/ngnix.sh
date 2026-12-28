@@ -13,12 +13,13 @@ source "$REPO_ROOT/lib/npm_client.sh"
 source "$REPO_ROOT/lib/payload_builder.sh"
 source "$REPO_ROOT/lib/ipv4_validator.sh"
 source "$REPO_ROOT/lib/blocklist.sh"
+source "$REPO_ROOT/lib/blocklist_db.sh"
 init_env "$REPO_ROOT" NPM_URL NPM_EMAIL NPM_PASSWORD ACCESS_LIST_ID
 
 # ---------------------------------------------------------------------------
 # Script-specific paths
 # ---------------------------------------------------------------------------
-IP_FILE="$REPO_ROOT/client_ips.txt"
+DB_FILE="$REPO_ROOT/blocklist.db"
 BACKUP_DIR="$REPO_ROOT/access_list_backups"
 STATUS_LOG="$REPO_ROOT/pipeline_status.log"
 
@@ -66,10 +67,9 @@ main() {
     exit 1
   fi
 
-  # --- Read client_ips.txt and validate each line at the trust boundary ---
-  if [[ ! -f "$IP_FILE" ]]; then
-    echo "ERROR: IP file not found at $IP_FILE" >&2
-    log_status "ERROR: IP file not found at $IP_FILE"
+  # --- Read active entries from blocklist.db and validate at the trust boundary ---
+  if ! blocklist_db_require_exists "$DB_FILE"; then
+    log_status "ERROR: Blocklist database not found or unreadable at $DB_FILE"
     exit 1
   fi
 
@@ -82,6 +82,7 @@ main() {
   # shellcheck disable=SC2064
   trap "rm -rf '$tmp_dir'" EXIT
   local deny_rules_file="$tmp_dir/deny_rules_file"
+  local active_ips_file="$tmp_dir/active_ips_file"
   local valid_ips_file="$tmp_dir/valid_ips_file"
   local malformed_file="$tmp_dir/malformed_file"
   local current_deny_file="$tmp_dir/current_deny_file"
@@ -91,24 +92,30 @@ main() {
     exit 1
   }
 
-  # Read and validate each Blocklist line through the Blocklist module;
+  blocklist_db_list_active "$DB_FILE" >"$active_ips_file" || {
+    echo "ERROR: Failed to read active IPs from $DB_FILE" >&2
+    log_status "ERROR: Failed to read active IPs from $DB_FILE"
+    exit 1
+  }
+
+  # Read and validate each active Blocklist entry through the Blocklist module;
   # malformed lines are rejected loudly and never deleted (ADR-0001).
-  read_blocklist "$IP_FILE" "$valid_ips_file" "$malformed_file" || {
-    echo "ERROR: Failed to read or process IP file at $IP_FILE" >&2
-    log_status "ERROR: Failed to read or process IP file at $IP_FILE"
+  read_blocklist "$active_ips_file" "$valid_ips_file" "$malformed_file" || {
+    echo "ERROR: Failed to read or process active IPs from $DB_FILE" >&2
+    log_status "ERROR: Failed to read or process active IPs from $DB_FILE"
     exit 1
   }
   if [[ -s "$malformed_file" ]]; then
     local malformed_count malformed escaped
     malformed_count=$(wc -l <"$malformed_file") || {
-      echo "ERROR: Failed to count malformed lines in $IP_FILE" >&2
-      log_status "ERROR: Failed to count malformed lines in $IP_FILE"
+      echo "ERROR: Failed to count malformed lines in $DB_FILE" >&2
+      log_status "ERROR: Failed to count malformed lines in $DB_FILE"
       exit 1
     }
-    log_status "WARNING: ${malformed_count} malformed line(s) rejected in $IP_FILE"
+    log_status "WARNING: ${malformed_count} malformed line(s) rejected in $DB_FILE"
     while IFS= read -r malformed || [[ -n "$malformed" ]]; do
       escaped="${malformed//$'\r'/\\r}"
-      echo "WARNING: Rejecting malformed line in $IP_FILE: '$escaped'" >&2
+      echo "WARNING: Rejecting malformed line in $DB_FILE: '$escaped'" >&2
       log_status "WARNING: Rejected malformed line: '$escaped'"
     done <"$malformed_file"
   fi
@@ -123,10 +130,10 @@ main() {
   ' "$valid_ips_file" >"$deny_rules_file" 2>&1 || {
     local jq_error
     jq_error=$(cat "$deny_rules_file")
-    echo "ERROR: Failed to process deny rules from $IP_FILE" >&2
+    echo "ERROR: Failed to process deny rules from $DB_FILE" >&2
     echo "DEBUG: CURRENT_DENY_IPS_JSON=$CURRENT_DENY_IPS_JSON" >&2
     echo "DEBUG: jq error: $jq_error" >&2
-    log_status "ERROR: Failed to process deny rules from $IP_FILE: $jq_error"
+    log_status "ERROR: Failed to process deny rules from $DB_FILE: $jq_error"
     exit 1
   }
 

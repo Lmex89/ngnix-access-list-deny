@@ -16,23 +16,26 @@ Your Nginx Proxy Manager access list is now updated with new deny rules and full
 
 ## How it works
 
-1. **Extract**—reads recent filtered log lines from Docker container and scrapes client IPs
+1. **Extract**—reads recent filtered log lines from Docker container and scrapes client IPs with their first matching log line
 2. **Validate**—rejects malformed or invalid IPs (strict IPv4 format + octet range check)
-3. **Deduplicate**—stores only new IPs not already in `client_ips.txt`
-4. **Apply**—adds those IPs as `deny` rules to Nginx Proxy Manager access list
-5. **Backup**—saves full access list state as JSON before applying changes
+3. **Deduplicate & store**—inserts only new IPs into `blocklist.db` (UTC creation time + first log line); revoked entries are never reactivated
+4. **Apply**—adds active (non-revoked) IPs as `deny` rules to Nginx Proxy Manager access list
+5. **Backup**—saves full access list state as JSON before Apply mutations, and copies `blocklist.db` into `blocklist_backups/` (last 30 copies) when a row is inserted or revoked
 6. **Safeties**—deny rules are placed before allow rules, allow-all is preserved, HTTP errors are caught explicitly, and rollback is available
 
 ## File reference
 
 | File | Purpose |
 |------|----------|
-| `bin/logs_reader_access_list.sh` | Extract unique IPs from Docker logs matching filter pattern; append new ones to `client_ips.txt` |
-| `bin/ngnix.sh` | Update Nginx Proxy Manager access list with deny rules for all IPs in `client_ips.txt` |
+| `bin/logs_reader_access_list.sh` | Extract unique IPs and first matching log lines from Docker logs; insert new ones into `blocklist.db` and back up DB on change |
+| `bin/ngnix.sh` | Update Nginx Proxy Manager access list with deny rules for all active IPs in `blocklist.db` |
 | `bin/main.sh` | Orchestrator: runs log extract, then access-list update; logs status to `pipeline_status.log` |
 | `bin/rollback_access_list.sh` | Restore access list to a previous backup; saves safety snapshot before restoring |
-| `client_ips.txt` | Persistent, growing list of all extracted IPs; manually edit to remove or add IPs |
-| `access_list_backups/` | Auto-created backups as JSON; named `access_list_2_YYYYMMDD_HHMMSS.json` |
+| `bin/revoke_ip.sh` | Soft-revoke one Client IP in `blocklist.db`, save a DB backup, and remind to delete the rule in the NPM UI |
+| `bin/import_blocklist.sh` | One-time atomic import from `client_ips.txt` (or given path) into a new `blocklist.db` |
+| `blocklist.db` | Authoritative SQLite Blocklist (gitignored); created only by `bin/import_blocklist.sh` |
+| `blocklist_backups/` | SQLite copies of `blocklist.db` (gitignored); keeps the last 30 copies |
+| `access_list_backups/` | Auto-created Access List backups as JSON; named `access_list_2_YYYYMMDD_HHMMSS.json` |
 
 ## Prerequisites
 
@@ -40,6 +43,7 @@ Your Nginx Proxy Manager access list is now updated with new deny rules and full
 - Docker CLI (for log reading)
 - `curl`
 - `jq`
+- `sqlite3`
 - Network access to your Nginx Proxy Manager API
 
 ## Setup
@@ -117,11 +121,51 @@ bash bin/ngnix.sh --dry-run
 
 `--dry-run` prints the exact PUT payload as JSON to stdout (banners stay on stderr, including `Access list would change: true|false`).
 
-Apply deny rules without running the reader (uses existing `client_ips.txt`):
+Apply deny rules without running the reader (uses existing active rows in `blocklist.db`):
 
 ```bash
 bash bin/ngnix.sh
 ```
+
+Revoke a false positive (sets `revoked_at`, backs up `blocklist.db`, does not remove the NPM UI rule):
+
+```bash
+bash bin/revoke_ip.sh 203.0.113.5
+```
+
+Then delete the corresponding Deny Rule manually in the Nginx Proxy Manager UI.
+
+One-time import from `client_ips.txt` into a new `blocklist.db`:
+
+```bash
+bash bin/import_blocklist.sh
+```
+
+(Pass an optional path argument to import from a saved copy. Refuses to run if `blocklist.db` already exists.)
+
+### Cutover (from `client_ips.txt` to `blocklist.db`)
+
+1. Pause the cron schedule.
+2. Record the current Dry Run output: `bash bin/ngnix.sh --dry-run`.
+3. Save a copy of `client_ips.txt` outside the repo.
+4. Pull/merge the SQLite changes.
+5. Run `bash bin/import_blocklist.sh` and verify the reported counts match.
+6. Run `bash bin/ngnix.sh --dry-run` again and confirm the planned Deny Rules match step 2.
+7. Resume the cron schedule and inspect `tail -n 20 pipeline_status.log`.
+8. Only after verifying live operation, untrack the old `client_ips.txt` (`git rm --cached client_ips.txt`).
+
+### Way back (reverting to `client_ips.txt`)
+
+To revert without losing IPs added after cutover:
+
+1. Pause the cron schedule.
+2. Export active IPs from `blocklist.db`:
+   ```bash
+   sqlite3 blocklist.db "SELECT ip FROM blocklist WHERE revoked_at = '' ORDER BY ip;" > /tmp/active_ips_export.txt
+   ```
+3. Revert the repo checkout to the pre-SQLite commit.
+4. Restore `client_ips.txt` from the export (`cp /tmp/active_ips_export.txt client_ips.txt`).
+5. Resume the cron schedule.
 
 ### Testing & local files
 
@@ -131,7 +175,7 @@ Test extraction against a local log file instead of Docker:
 bash bin/logs_reader_access_list.sh ./path/to/my_logs.txt
 ```
 
-This prints extracted IPs to stdout without modifying `client_ips.txt` unless new IPs are found.
+This prints extracted IPs to stdout and inserts any new ones into `blocklist.db` (creating a backup in `blocklist_backups/` only when at least one row is inserted).
 
 ### Rollback & recovery
 
@@ -180,8 +224,8 @@ Or every 30 minutes:
 
 ## Important notes
 
-- **Git safety**: `.env` is in `.gitignore` — never commit credentials. Use `.env.example` for documentation.
-- **IP list grows**: `client_ips.txt` is persistent and never auto-cleaned. Removing a false positive takes two manual steps: delete the line from `client_ips.txt` **and** delete the rule in the NPM UI. Rollback alone does not unblock — the next run re-adds any deny whose IP is still listed.
+- **Git safety**: `.env`, `blocklist.db`, `blocklist.db-*`, and `blocklist_backups/` are in `.gitignore` — never commit credentials or database files containing log lines. Use `.env.example` for documentation.
+- **Blocklist grows (append-only)**: `blocklist.db` rows are never deleted. Removing a false positive takes two manual steps: run `bash bin/revoke_ip.sh <ipv4>` **and** delete the rule in the NPM UI. Rollback alone does not unblock — the next run re-adds any deny whose IP is still active.
 - **Script names**: `bin/main.sh` gracefully handles both `nignix.sh` and `ngnix.sh` naming for compatibility.
 - **Allow-all rule**: Scripts automatically preserve an `allow all` rule in the access list to prevent lockout.
 - **Status log**: `bin/main.sh`, `bin/ngnix.sh` and `bin/rollback_access_list.sh` write timestamped events (including curl/HTTP failures) to `pipeline_status.log` for monitoring.

@@ -11,14 +11,16 @@ rules into a **live** Nginx Proxy Manager (NPM) access list. No build system; CI
   into temp dirs and use a local mock HTTP server.
 - `--dry-run` is not side-effect free: it authenticates, `GET`s the list, and writes a
   backup; it only skips the final `PUT`. It prints the payload JSON to stdout.
-- `client_ips.txt` **is** the Blocklist state. Every line becomes a `deny` rule on the next
-  Apply. Append deliberately, never in bulk. It is tracked in git even though `.gitignore`
-  lists it, so expect it modified after pipeline runs.
-- Removing a false positive is manual: delete the line from `client_ips.txt` **and** the
-  rule in the NPM UI. Scripts never revoke denies, and Rollback does not touch
-  `client_ips.txt` (rolled-back denies return on the next Apply).
-- Malformed `client_ips.txt` lines (CRLF, whitespace, garbage) are rejected by Apply with a
-  stderr warning and status-log entry; they are never applied and never deleted.
+- `blocklist.db` **is** the Blocklist state (SQLite, single table `blocklist`: `ip`, `created_at`,
+  `first_log_line`, `revoked_at`). Active entries (`revoked_at = ''`) become `deny` rules
+  on the next Apply. Scrape and Apply abort if `blocklist.db` is missing and never create it.
+  Only `bin/import_blocklist.sh` creates `blocklist.db` (atomically, refusing to overwrite).
+- Removing a false positive is two manual steps: run `bash bin/revoke_ip.sh <ipv4>` (sets
+  `revoked_at`, backs up `blocklist.db`, keeps row so Scrape never reactivates it) **and**
+  delete the rule in the NPM UI. Scripts never revoke denies in NPM, and Rollback does not
+  touch `blocklist.db` (rolled-back denies whose IP is still active return on the next Apply).
+- Malformed active entries (CRLF, whitespace, garbage) are rejected by Apply and import
+  with a stderr warning (and status-log entry on Apply); they are never applied and never deleted.
 
 ## Commands
 
@@ -28,7 +30,9 @@ rules into a **live** Nginx Proxy Manager (NPM) access list. No build system; CI
 | Scrape IPs only (Docker) | `bash bin/logs_reader_access_list.sh` |
 | Scrape from a local fixture (no Docker) | `bash bin/logs_reader_access_list.sh ./fixture.log` |
 | Preview pending denies | `bash bin/ngnix.sh --dry-run` |
-| Apply denies from existing `client_ips.txt` | `bash bin/ngnix.sh` |
+| Apply denies from existing `blocklist.db` | `bash bin/ngnix.sh` |
+| Revoke one Client IP | `bash bin/revoke_ip.sh <ipv4>` |
+| One-time import from `client_ips.txt` | `bash bin/import_blocklist.sh [source_file]` |
 | Roll back latest Apply backup | `bash bin/rollback_access_list.sh` |
 | Roll back a specific backup | `bash bin/rollback_access_list.sh access_list_2_YYYYMMDD_HHMMSS.json` |
 | Run all unit tests | `python3 -m unittest tests/test_access_list.py` |
@@ -47,10 +51,10 @@ developing, run only the affected class (e.g.
 `bash scripts/lint.sh` once. Run `tests/test_lint.py` only when `scripts/lint.sh` changes.
 Do not re-run checks that already passed on the same code.
 
-Fixture mode still requires `.env` to exist (any `KEY=VALUE` content works) but needs no
-Docker variables and does not touch `logs.txt`; it **does** append new IPs to the repo's
-`client_ips.txt`, so use a temp copy of the repo when testing. Fixture lines look like
-`[Client 203.0.113.9] denied`.
+Fixture mode still requires `.env` to exist (any `KEY=VALUE` content works) and `blocklist.db`
+to exist, needs no Docker variables, and does not touch `logs.txt`; it **does** insert new
+IPs into the repo's `blocklist.db`, so use a temp copy of the repo when testing. Fixture
+lines look like `[Client 203.0.113.9] denied`.
 
 ## How the pieces fit
 
@@ -60,12 +64,15 @@ Docker variables and does not touch `logs.txt`; it **does** append new IPs to th
   running, runs
   `docker exec … bash -c "grep -hiE '${FILTER_PATTERN}' ${DOCKER_CONTAINER_LOG} …"`, tails
   `LINES_TO_READ` **matching** lines into `logs.txt` and prints it; file arg → prints that
-  file. `main` stores the lines in a temp file; `extract_client_ips` extracts
-  `[Client <ipv4>]` and validates octets; only new IPs are appended. Zero matches is
-  success (`grep` exit 1); only `grep` exit >1 is a failure. `FILTER_PATTERN` is embedded
+  file. `main` stores the lines in a temp file; `extract_client_ip_lines` extracts
+  `[Client <ipv4>]` and its first matching log line, validating octets; `INSERT OR IGNORE`
+  adds only unseen IPs (never reactivating revoked entries) and backs up `blocklist.db` to
+  `blocklist_backups/` (last 30 copies) only when at least one row was inserted. Zero matches
+  is success (`grep` exit 1); only `grep` exit >1 is a failure. `FILTER_PATTERN` is embedded
   in single quotes inside `bash -c`, so it cannot contain a single quote.
-- Apply: auth `POST /tokens` → `GET access-lists/{id}?expand=clients,items` → read and
-  validate `client_ips.txt` via `read_blocklist` (from `lib/blocklist.sh`) → build payload → compare with live → stop if equal
+- Apply: auth `POST /tokens` → `GET access-lists/{id}?expand=clients,items` → read active
+  rows from `blocklist.db` via `blocklist_db_list_active`, validate through `read_blocklist`
+  (from `lib/blocklist.sh`) → build payload → compare with live → stop if equal
   and no pending marker → JSON backup → `PUT`. The marker `.apply_pending_<id>` exists from
   just before the `PUT` until it succeeds, forcing a re-send (NPM saves rules before reloading
   nginx). Normal runs no longer print the full JSON (Dry Run still does). Payload rebuilds
@@ -73,6 +80,14 @@ Docker variables and does not touch `logs.txt`; it **does** append new IPs to th
   dedupes clients by `directive|address`, and orders denies before allows. Read
   `lib/payload_builder.sh` before changing this; dropping these behaviors can lock users out
   or wipe basic-auth users.
+- Revoke (`bin/revoke_ip.sh <ipv4>`): validates IPv4, marks the active row in `blocklist.db`
+  with a UTC `revoked_at` (fails cleanly for unknown, already-revoked, invalid IP, or missing
+  DB), backs up `blocklist.db` (last 30 copies), and reminds the operator to delete the Deny
+  Rule in the NPM UI.
+- Import (`bin/import_blocklist.sh [source_file]`): one-time import from `client_ips.txt`
+  (or given path) into a new `blocklist.db` built aside and moved atomically into place.
+  Refuses to run if `blocklist.db` already exists, reports malformed lines, verifies counts,
+  and cleans up partial temp DBs on failure/interrupt.
 - Rollback: resolves explicit path/filename or defaults to the newest Apply backup
   (`*_dry_run_*` backups and `*_before_rollback_*` safety snapshots are excluded unless passed explicitly), validates
   JSON, saves current state as a safety snapshot, then `PUT`s with password blanking,
@@ -84,11 +99,12 @@ Docker variables and does not touch `logs.txt`; it **does** append new IPs to th
   `backup_naming.sh` (single backup naming, writing, selection, and shared
   `snapshot_and_write_access_list` step; explicit `backup_dir`/`access_list_id` inputs;
   depends on `env.sh`, and `snapshot_and_write_access_list` calls `put_access_list` from
-  `npm_client.sh`), `blocklist.sh` (Blocklist reads, validation, and append-only writes used
-  by Apply and Scrape; creates the file if missing on append; depends on `validate_ipv4`
-  from `lib/ipv4_validator.sh`), `ip_extractor.sh` (`extract_client_ips`, used by Scrape;
-  depends on `validate_ipv4` from `lib/ipv4_validator.sh`), `payload_builder.sh`,
-  `ipv4_validator.sh`.
+  `npm_client.sh`), `blocklist.sh` (Blocklist validation and legacy text read/append helpers;
+  depends on `validate_ipv4` from `lib/ipv4_validator.sh`), `blocklist_db.sh` (single owner of
+  SQLite Blocklist queries, escaping, busy timeout, revocation, and 30-copy online backups;
+  depends on `validate_ipv4` from `lib/ipv4_validator.sh`), `ip_extractor.sh`
+  (`extract_client_ips` and `extract_client_ip_lines`, used by Scrape; depends on
+  `validate_ipv4` from `lib/ipv4_validator.sh`), `payload_builder.sh`, `ipv4_validator.sh`.
 - `api_request` resets `HTTP_CODE`/`BODY` each call and logs curl failures; callers must
   propagate failures (`|| return 1` / `|| exit 1`), never rely on `set -e` inside `$(…)`.
 - Scripts resolve `SCRIPT_DIR`/`REPO_ROOT` themselves, so cwd does not matter. Each loads
@@ -137,7 +153,7 @@ run `codegraph init` before exploring.
 - `GLOSSARY.md` and `docs/adr/0001-append-only-deny-state.md` — domain vocabulary and the
   append-only deny decision.
 - `MIGRATION_GUIDE.md` — cron path changes after `bin/` reorganization.
-- `SQLITE_MIGRATION_PLAN.md` — proposal only, **not implemented**; `client_ips.txt` is
-  still the state.
+- `SQLITE_MIGRATION_PLAN.md` — original migration proposal, superseded by `blocklist.db`
+  (issue #50).
 - Issue tracker: GitHub Issues for `Lmex89/ngnix-access-list-deny` via `gh`; conventions in
   `docs/agents/issue-tracker.md`.

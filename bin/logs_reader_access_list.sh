@@ -9,15 +9,15 @@ trap 'echo "ERROR: $(basename "$0") failed at line $LINENO" >&2' ERR
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 source "$REPO_ROOT/lib/env.sh"
-source "$REPO_ROOT/lib/blocklist.sh"
 source "$REPO_ROOT/lib/ipv4_validator.sh"
 source "$REPO_ROOT/lib/ip_extractor.sh"
+source "$REPO_ROOT/lib/blocklist_db.sh"
 
 # ---------------------------------------------------------------------------
 # Dependency checks
 # ---------------------------------------------------------------------------
 check_dependencies() {
-  local deps=("cat" "grep" "mktemp" "sed" "sort" "tail" "wc")
+  local deps=("cat" "date" "find" "grep" "mktemp" "sed" "sort" "sqlite3" "tail")
   if [[ $# -eq 0 ]]; then
     deps+=("docker")
   fi
@@ -33,11 +33,12 @@ check_dependencies() {
 # Helpers
 # ---------------------------------------------------------------------------
 OUTPUT_FILE="$REPO_ROOT/logs.txt"
-IP_FILE="$REPO_ROOT/client_ips.txt"
+DB_FILE="$REPO_ROOT/blocklist.db"
+DB_BACKUP_DIR="$REPO_ROOT/blocklist_backups"
 
 print_usage() {
   echo "Usage: $(basename "$0") [log_file]"
-  echo "Without a file, the script refreshes logs.txt from Docker, prints unique client IPs, and appends new ones to client_ips.txt."
+  echo "Without a file, the script refreshes logs.txt from Docker, prints unique client IPs, and inserts new ones into blocklist.db."
 }
 
 # ---------------------------------------------------------------------------
@@ -115,34 +116,45 @@ main() {
     fetch_adapter=fetch_from_docker
   fi
 
-  local candidates_file
-  candidates_file=$(mktemp) || {
-    echo "Error: Failed to create temporary file" >&2
+  blocklist_db_require_exists "$DB_FILE" || return 1
+
+  local tmp_dir candidates_file entries_file
+  tmp_dir=$(mktemp -d) || {
+    echo "Error: Failed to create temporary directory" >&2
     return 1
   }
+  candidates_file="$tmp_dir/candidates.log"
+  entries_file="$tmp_dir/entries.tsv"
   # shellcheck disable=SC2064
-  trap "rm -f '$candidates_file'" EXIT
+  trap "rm -rf '$tmp_dir'" EXIT
 
   "$fetch_adapter" "$@" >"$candidates_file" || return 1
 
-  local extracted_output
-  extracted_output=$(extract_client_ips <"$candidates_file") || return 1
+  extract_client_ip_lines <"$candidates_file" >"$entries_file" || return 1
 
-  local extracted_ips=()
-  if [[ -n "$extracted_output" ]]; then
-    mapfile -t extracted_ips <<<"$extracted_output"
-  fi
-
-  if [[ ${#extracted_ips[@]} -eq 0 ]]; then
-    # No IPs: still create a missing Blocklist and fail if it is not a readable regular file.
-    append_blocklist_ips "$IP_FILE" || return 1
+  if [[ ! -s "$entries_file" ]]; then
     echo "No valid client IPs found." >&2
     exit 0
   fi
 
-  append_blocklist_ips "$IP_FILE" "${extracted_ips[@]}" || return 1
+  local created_at
+  created_at=$(date -u +%Y-%m-%dT%H:%M:%SZ) || {
+    echo "Error: Failed to compute UTC timestamp" >&2
+    return 1
+  }
 
-  printf '%s\n' "${extracted_ips[@]}"
+  local inserted_count
+  inserted_count=$(blocklist_db_insert_entries "$DB_FILE" "$entries_file" "$created_at") || return 1
+
+  if ((inserted_count > 0)); then
+    blocklist_db_backup "$DB_FILE" "$DB_BACKUP_DIR" >/dev/null || return 1
+  fi
+
+  local entry
+  while IFS= read -r entry || [[ -n "$entry" ]]; do
+    [[ -z "$entry" ]] && continue
+    printf '%s\n' "${entry%%$'\t'*}"
+  done <"$entries_file"
 }
 
 main "$@"

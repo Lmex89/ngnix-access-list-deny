@@ -15,11 +15,11 @@ A **Client IP** seen in a log line that matches the suspicious-activity filter. 
 _Avoid_: bad IP, attacker
 
 **Blocklist**:
-The authoritative, append-only set of **Client IPs** that must be denied. Every member becomes a **Deny Rule** at the next **Apply**; leaving the set is a manual act (**Unblock**).
+The authoritative, append-only SQLite database (`blocklist.db`) of **Client IPs** that must be denied, recording when each IP was added (UTC), the first matching log line, and when (if ever) it was revoked. Entries are never deleted; active entries become **Deny Rules** at the next **Apply**. Imported entries have empty creation time and log line.
 _Avoid_: banlist, blacklist, IP list
 
 **Malformed Line**:
-A **Blocklist** line that is not a well-formed IPv4 address (CRLF remnant, whitespace, garbage from a manual edit). **Apply** rejects it at the trust boundary and reports it; it is never applied and never deleted from the **Blocklist**.
+A **Blocklist** entry that is not a well-formed IPv4 address (CRLF remnant, whitespace, garbage). **Apply** and one-time import reject it at the trust boundary and report it; it is never applied and never deleted from the **Blocklist**.
 _Avoid_: bad line, invalid IP
 
 **Access List**:
@@ -27,7 +27,7 @@ The named proxy policy that combines address rules (allow/deny) with basic-auth 
 _Avoid_: ACL, firewall
 
 **Deny Rule**:
-An entry in the **Access List** that refuses traffic from one address. The live expression of a **Blocklist** member.
+An entry in the **Access List** that refuses traffic from one address. The live expression of an active **Blocklist** member.
 _Avoid_: ban, block entry
 
 **Allow-all Rule**:
@@ -39,17 +39,17 @@ A **Blocklist** member blocked by mistake — legitimate traffic that matched th
 _Avoid_: wrong ban
 
 **Unblock**:
-The manual removal of a **False Positive**: delete it from the **Blocklist** and delete its **Deny Rule** in the proxy UI. The only path to permanent revocation; no script performs it.
+The manual revocation of a **False Positive**: run `bin/revoke_ip.sh <ipv4>` to mark its **Blocklist** row revoked (so **Scrape** never reactivates it and **Apply** ignores it) and delete its **Deny Rule** in the proxy UI. The only path to permanent revocation.
 _Avoid_: rollback, unban
 
 ### Operations
 
 **Scrape**:
-Read recent matching proxy log lines and append newly seen **Suspicious Client IPs** to the **Blocklist**. Never removes entries.
+Read recent matching proxy log lines and insert newly seen **Suspicious Client IPs** (with UTC creation time and first matching log line) into the **Blocklist**. Never removes or reactivates revoked entries, and backs up the database only when a row is inserted.
 _Avoid_: harvest, collect
 
 **Apply**:
-Add a **Deny Rule** for each **Blocklist** member not yet present in the **Access List**, preserving all existing rules and the **Allow-all Rule**. Adds only; never revokes.
+Add a **Deny Rule** for each active (non-revoked) **Blocklist** member not yet present in the **Access List**, preserving all existing rules and the **Allow-all Rule**. Adds only; never revokes.
 _Avoid_: sync, push, update
 
 **Pipeline**:
@@ -61,9 +61,9 @@ A preview of an **Apply**: reports whether the **Access List** would change and 
 _Avoid_: test mode, simulation
 
 **Backup**:
-A snapshot of the whole **Access List**, taken before every mutation attempt — including **Dry Runs** and **Rollbacks**.
+A snapshot of state taken before mutations: JSON snapshots of the whole **Access List** (taken before every Apply mutation, **Dry Run**, and **Rollback**), and SQLite copies of the **Blocklist** database in `blocklist_backups/` (taken when **Scrape** inserts a row or on revocation, retaining the last 30 copies).
 _Avoid_: dump, export
 
 **Rollback**:
-Restore the **Access List** from a **Backup**. Does not touch the **Blocklist**, so any rolled-back **Deny Rule** whose IP is still listed returns at the next **Apply**.
+Restore the **Access List** from a **Backup**. Does not touch the **Blocklist**, so any rolled-back **Deny Rule** whose IP is still active returns at the next **Apply**.
 _Avoid_: undo, revert, unblock

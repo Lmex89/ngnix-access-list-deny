@@ -11,6 +11,9 @@ pipeline_status.log
 
 # Generated data
 client_ips.txt
+blocklist.db
+blocklist.db-*
+blocklist_backups/
 access_list_backups/
 access_list_*.json
 .apply_pending_*
