@@ -73,32 +73,18 @@ main() {
     exit 1
   fi
 
-  local deny_rules_file valid_ips_file malformed_file current_deny_file
-  deny_rules_file=$(mktemp) || {
-    echo "ERROR: Failed to create temporary file" >&2
-    log_status "ERROR: Failed to create temporary file"
-    exit 1
-  }
-  valid_ips_file=$(mktemp) || {
-    rm -f "$deny_rules_file"
-    echo "ERROR: Failed to create temporary file" >&2
-    log_status "ERROR: Failed to create temporary file"
-    exit 1
-  }
-  malformed_file=$(mktemp) || {
-    rm -f "$deny_rules_file" "$valid_ips_file"
-    echo "ERROR: Failed to create temporary file" >&2
-    log_status "ERROR: Failed to create temporary file"
-    exit 1
-  }
-  current_deny_file=$(mktemp) || {
-    rm -f "$deny_rules_file" "$valid_ips_file" "$malformed_file"
+  local tmp_dir
+  tmp_dir=$(mktemp -d) || {
     echo "ERROR: Failed to create temporary file" >&2
     log_status "ERROR: Failed to create temporary file"
     exit 1
   }
   # shellcheck disable=SC2064
-  trap "rm -f '$deny_rules_file' '$valid_ips_file' '$malformed_file' '$current_deny_file'" EXIT
+  trap "rm -rf '$tmp_dir'" EXIT
+  local deny_rules_file="$tmp_dir/deny_rules_file"
+  local valid_ips_file="$tmp_dir/valid_ips_file"
+  local malformed_file="$tmp_dir/malformed_file"
+  local current_deny_file="$tmp_dir/current_deny_file"
   printf '%s\n' "$CURRENT_DENY_IPS_JSON" >"$current_deny_file" || {
     echo "ERROR: Failed to write temporary deny IP file" >&2
     log_status "ERROR: Failed to write temporary deny IP file"
@@ -113,17 +99,17 @@ main() {
     exit 1
   }
   if [[ -s "$malformed_file" ]]; then
-    local malformed_count malformed
+    local malformed_count malformed escaped
     malformed_count=$(wc -l <"$malformed_file") || {
       echo "ERROR: Failed to count malformed lines in $IP_FILE" >&2
       log_status "ERROR: Failed to count malformed lines in $IP_FILE"
       exit 1
     }
-    malformed_count="${malformed_count//[[:space:]]/}"
     log_status "WARNING: ${malformed_count} malformed line(s) rejected in $IP_FILE"
     while IFS= read -r malformed || [[ -n "$malformed" ]]; do
-      echo "WARNING: Rejecting malformed line in $IP_FILE: '${malformed//$'\r'/\\r}'" >&2
-      log_status "WARNING: Rejected malformed line: '${malformed//$'\r'/\\r}'"
+      escaped="${malformed//$'\r'/\\r}"
+      echo "WARNING: Rejecting malformed line in $IP_FILE: '$escaped'" >&2
+      log_status "WARNING: Rejected malformed line: '$escaped'"
     done <"$malformed_file"
   fi
 
