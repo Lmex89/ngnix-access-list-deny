@@ -1127,6 +1127,21 @@ class ScrapeTest(unittest.TestCase):
         self.assertIn("10.0.0.1", ips)
         self.assertIn("10.0.0.2", ips)
 
+    def test_docker_adapter_respects_lines_to_read_limit(self):
+        (self.directory / ".env").write_text(
+            "DOCKER_CONTAINER_NAME=fake\n"
+            "DOCKER_CONTAINER_LOG=/var/log/fake.log\n"
+            "FILTER_PATTERN=denied\n"
+            "LINES_TO_READ=1\n"
+        )
+        result = self.run_scrape_with_fake_docker(
+            self.RUNNING,
+            "echo '[Client 10.0.0.1] denied'; echo '[Client 10.0.0.2] denied'; exit 0",
+        )
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertEqual((self.directory / "logs.txt").read_text(), "[Client 10.0.0.2] denied\n")
+        self.assertEqual((self.directory / "client_ips.txt").read_text().splitlines(), ["10.0.0.2"])
+
     def test_docker_failure_fails_loudly(self):
         # Container missing: inspect fails -> Scrape fails, distinct from no-match.
         result = self.run_scrape_with_fake_docker(
@@ -1564,6 +1579,19 @@ class MainPipelineTest(unittest.TestCase):
         self.assertIn("ERROR: ngnix.sh failed", status)
 
 
+def run_bash(script, *modules, strict=True, input=None):
+    """Source the named lib/ modules in a fresh bash and run script."""
+    mode = "set -Eeuo pipefail" if strict else "set -u"
+    sources = "\n".join(f"source '{REPO_ROOT}/lib/{m}'" for m in modules)
+    return subprocess.run(
+        ["bash", "-c", f"{mode}\n{sources}\n{script}"],
+        input=input, capture_output=True, text=True, timeout=10,
+    )
+
+
+BLOCKLIST_MODULES = ("ipv4_validator.sh", "blocklist.sh")
+
+
 class BackupNamingTest(unittest.TestCase):
     """lib/backup_naming.sh and write_backup, driven directly through bash."""
 
@@ -1573,15 +1601,10 @@ class BackupNamingTest(unittest.TestCase):
         self.dir = Path(self.temp.name)
 
     def run_bash(self, script, *, strict=True, source_modules=("env.sh", "backup_naming.sh")):
-        mode = "set -Eeuo pipefail" if strict else "set -u"
-        sources = "\n".join(f"source '{REPO_ROOT}/lib/{m}'" for m in source_modules)
-        return subprocess.run(
-            ["bash", "-c", f"{mode}\n{sources}\n{script}"],
-            capture_output=True, text=True, timeout=10,
-        )
+        return run_bash(script, *source_modules, strict=strict)
 
     def bash(self, script):
-        return self.run_bash(script, source_modules=("env.sh", "backup_naming.sh", "npm_client.sh"))
+        return run_bash(script, "env.sh", "backup_naming.sh", "npm_client.sh")
 
     def test_names_follow_documented_scheme(self):
         result = self.bash("apply_backup_name 7; echo; safety_backup_name 7")
@@ -1913,18 +1936,6 @@ class BlocklistReadTest(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.dir = Path(self.temp.name)
 
-    def run_bash(self, script, *, strict=True):
-        mode = "set -Eeuo pipefail" if strict else "set -u"
-        return subprocess.run(
-            [
-                "bash",
-                "-c",
-                f"{mode}\nsource '{REPO_ROOT}/lib/ipv4_validator.sh'\n"
-                f"source '{REPO_ROOT}/lib/blocklist.sh'\n{script}",
-            ],
-            capture_output=True, text=True, timeout=10,
-        )
-
     def test_read_blocklist_separates_valid_and_malformed_without_globals_or_warnings(self):
         blocklist = self.dir / "client_ips.txt"
         valid_out = self.dir / "valid.txt"
@@ -1932,10 +1943,10 @@ class BlocklistReadTest(unittest.TestCase):
         raw = b"198.51.100.1\n\n10.0.0.1\r\n\r\n   \ngarbage\n203.0.113.9"
         blocklist.write_bytes(raw)
 
-        result = self.run_bash(
+        result = run_bash(
             f"""read_blocklist '{blocklist}' '{valid_out}' '{malformed_out}'
 printf 'has_global=%s\n' "${{MALFORMED_LINES+yes}}"
-"""
+""", *BLOCKLIST_MODULES,
         )
         self.assertEqual(result.returncode, 0, msg=result.stderr)
         self.assertEqual(result.stderr, "")
@@ -1952,7 +1963,7 @@ printf 'has_global=%s\n' "${{MALFORMED_LINES+yes}}"
         malformed_out = self.dir / "malformed.txt"
         missing_dir_out = self.dir / "no-such-dir" / "out.txt"
 
-        result = self.run_bash(
+        result = run_bash(
             f"""read_blocklist '' '{valid_out}' '{malformed_out}'
 echo "empty_arg=$?"
 read_blocklist '{missing}' '{valid_out}' '{malformed_out}'
@@ -1963,8 +1974,7 @@ read_blocklist '{blocklist}' '{missing_dir_out}' '{malformed_out}'
 echo "bad_valid_out=$?"
 read_blocklist '{blocklist}' '{valid_out}' '{missing_dir_out}'
 echo "bad_malformed_out=$?"
-""",
-            strict=False,
+""", *BLOCKLIST_MODULES, strict=False,
         )
         self.assertEqual(
             result.stdout.strip().splitlines(),
@@ -1982,9 +1992,8 @@ echo "bad_malformed_out=$?"
         valid_out = self.dir / "valid.txt"
         malformed_out = self.dir / "malformed.txt"
 
-        result = self.run_bash(
-            f"read_blocklist '{blocklist}' '{valid_out}' '{malformed_out}'",
-            strict=False,
+        result = run_bash(
+            f"read_blocklist '{blocklist}' '{valid_out}' '{malformed_out}'", *BLOCKLIST_MODULES, strict=False,
         )
         self.assertEqual(result.returncode, 1)
         self.assertIn("Failed to read blocklist", result.stderr)
@@ -1996,8 +2005,8 @@ echo "bad_malformed_out=$?"
         raw = b"198.51.100.1\ngarbage\n\xff\r\n203.0.113.7\n"
         blocklist.write_bytes(raw)
 
-        result = self.run_bash(
-            f"read_blocklist '{blocklist}' '{valid_out}' '{malformed_out}'"
+        result = run_bash(
+            f"read_blocklist '{blocklist}' '{valid_out}' '{malformed_out}'", *BLOCKLIST_MODULES,
         )
         self.assertEqual(result.returncode, 0, msg=result.stderr)
         self.assertEqual(valid_out.read_bytes(), b"198.51.100.1\n203.0.113.7\n")
@@ -2008,30 +2017,76 @@ echo "bad_malformed_out=$?"
 class Ipv4ValidatorTest(unittest.TestCase):
     """lib/ipv4_validator.sh validates IPv4 strings only and performs no file I/O."""
 
-    def run_bash(self, script):
-        return subprocess.run(
-            ["bash", "-c", f"set -Eeuo pipefail\nsource '{REPO_ROOT}/lib/ipv4_validator.sh'\n{script}"],
-            capture_output=True, text=True, timeout=10,
-        )
-
     def test_validate_ipv4_checks_address_syntax_and_octet_range(self):
-        result = self.run_bash(
+        result = run_bash(
             """for addr in 0.0.0.0 198.51.100.1 255.255.255.255; do
   validate_ipv4 "$addr" || { echo "expected valid: $addr" >&2; exit 1; }
 done
 for bad in '' 'not-an-ip' '1.2.3' '256.0.0.1' $'198.51.100.1\\r' ' 198.51.100.1 '; do
   if validate_ipv4 "$bad"; then echo "expected invalid: $bad" >&2; exit 1; fi
 done
-"""
+""",
+            "ipv4_validator.sh",
         )
         self.assertEqual(result.returncode, 0, msg=result.stderr)
 
-    def test_validator_does_not_expose_file_filtering(self):
-        result = self.run_bash(
-            "if declare -F filter_valid_ips >/dev/null; then echo 'still_defined'; else echo 'removed'; fi"
+    def test_validate_ipv4_rejects_leading_zero_octets_without_bash_errors(self):
+        result = run_bash(
+            """for addr in 0.0.0.0 10.0.0.1; do
+  validate_ipv4 "$addr" || { echo "expected valid: $addr" >&2; exit 1; }
+done
+for bad in 08.09.1.1 008.1.1.1 010.1.1.1; do
+  if validate_ipv4 "$bad"; then echo "expected invalid: $bad" >&2; exit 1; fi
+done
+""",
+            "ipv4_validator.sh",
         )
         self.assertEqual(result.returncode, 0, msg=result.stderr)
-        self.assertEqual(result.stdout.strip(), "removed")
+        self.assertEqual(result.stderr, "")
+
+
+class IpExtractorTest(unittest.TestCase):
+    """lib/ip_extractor.sh extracts and validates Client IPs from log lines on stdin."""
+
+    def run_extractor(self, log_text, *, prefix="", suffix="", strict=True):
+        return run_bash(
+            f"{prefix}extract_client_ips{suffix}", "ipv4_validator.sh", "ip_extractor.sh",
+            strict=strict, input=log_text,
+        )
+
+    def test_extracts_unique_valid_client_ips_and_warns_on_malformed(self):
+        lines = (
+            "2026-01-01 normal line\n"
+            "[Client 203.0.113.5] denied\n"
+            "[Client 198.51.100.2] blocked [Client 203.0.113.5] again\n"
+            "[Client 999.999.999.999] malformed octet\n"
+            "[Client 10.0.0.1] denied\n"
+        )
+        result = self.run_extractor(lines)
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertEqual(result.stdout.splitlines(), ["10.0.0.1", "198.51.100.2", "203.0.113.5"])
+        self.assertIn("999.999.999.999", result.stderr)
+
+    def test_zero_matches_and_empty_input_succeed_silently(self):
+        for payload in ("", "no client ip here\nanother normal line\n"):
+            with self.subTest(payload=payload):
+                result = self.run_extractor(payload)
+                self.assertEqual(result.returncode, 0, msg=result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertEqual(result.stderr, "")
+
+    def test_extraction_failure_returns_nonzero_without_exiting_shell(self):
+        for failing_cmd in ("sort", "sed"):
+            with self.subTest(failing_cmd=failing_cmd):
+                result = self.run_extractor(
+                    "[Client 203.0.113.5] denied\n",
+                    prefix=f"{failing_cmd}() {{ return 2; }}\n",
+                    suffix="; printf 'rc=%d\\n' \"$?\"",
+                    strict=False,
+                )
+                self.assertEqual(result.returncode, 0, msg=result.stderr)
+                self.assertEqual(result.stdout, "rc=1\n")
+                self.assertIn("Failed to extract", result.stderr)
 
 
 if __name__ == "__main__":

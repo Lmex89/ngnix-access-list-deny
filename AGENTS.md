@@ -56,10 +56,12 @@ Docker variables and does not touch `logs.txt`; it **does** append new IPs to th
 
 - `bin/main.sh` runs `bin/logs_reader_access_list.sh`, then `bin/ngnix.sh`; either failure
   aborts the pipeline and is recorded in `pipeline_status.log`.
-- Reader: no arg → checks container is running, runs
+- Reader: two fetch adapters stream candidate lines to stdout. No arg → checks container is
+  running, runs
   `docker exec … bash -c "grep -hiE '${FILTER_PATTERN}' ${DOCKER_CONTAINER_LOG} …"`, tails
-  `LINES_TO_READ` **matching** lines into `logs.txt`; file arg → scans that file directly.
-  Extracts `[Client <ipv4>]`, validates octets, appends only new IPs. Zero matches is
+  `LINES_TO_READ` **matching** lines into `logs.txt` and prints it; file arg → prints that
+  file. `main` stores the lines in a temp file; `extract_client_ips` extracts
+  `[Client <ipv4>]` and validates octets; only new IPs are appended. Zero matches is
   success (`grep` exit 1); only `grep` exit >1 is a failure. `FILTER_PATTERN` is embedded
   in single quotes inside `bash -c`, so it cannot contain a single quote.
 - Apply: auth `POST /tokens` → `GET access-lists/{id}?expand=clients,items` → read and
@@ -84,7 +86,9 @@ Docker variables and does not touch `logs.txt`; it **does** append new IPs to th
   depends on `env.sh`, and `snapshot_and_write_access_list` calls `put_access_list` from
   `npm_client.sh`), `blocklist.sh` (Blocklist reads, validation, and append-only writes used
   by Apply and Scrape; creates the file if missing on append; depends on `validate_ipv4`
-  from `lib/ipv4_validator.sh`), `payload_builder.sh`, `ipv4_validator.sh`.
+  from `lib/ipv4_validator.sh`), `ip_extractor.sh` (`extract_client_ips`, used by Scrape;
+  depends on `validate_ipv4` from `lib/ipv4_validator.sh`), `payload_builder.sh`,
+  `ipv4_validator.sh`.
 - `api_request` resets `HTTP_CODE`/`BODY` each call and logs curl failures; callers must
   propagate failures (`|| return 1` / `|| exit 1`), never rely on `set -e` inside `$(…)`.
 - Scripts resolve `SCRIPT_DIR`/`REPO_ROOT` themselves, so cwd does not matter. Each loads
@@ -105,7 +109,8 @@ Docker variables and does not touch `logs.txt`; it **does** append new IPs to th
   `exit`.
 - `lib/npm_client.sh` pins `PATH` for Apply/Rollback; the reader does not.
 - Tests live in `tests/test_access_list.py` (Apply, Rollback, Scrape, config loader, main
-  pipeline, backup naming, shared failure paths) and `tests/test_lint.py`.
+  pipeline, backup naming, shared failure paths, IP extraction, Blocklist reads, the IPv4
+  validator) and `tests/test_lint.py`.
 
 ## Do not read or glob these
 

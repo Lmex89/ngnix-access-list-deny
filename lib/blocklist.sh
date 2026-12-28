@@ -129,7 +129,7 @@ append_blocklist_ips() {
   done
 
   printf '%s' "$payload" >>"$blocklist_file" || {
-    echo "Error: Failed to write to blocklist file: $blocklist_file" >&2
+    _blocklist_write_error "to blocklist file" "$blocklist_file"
     return 1
   }
 }
