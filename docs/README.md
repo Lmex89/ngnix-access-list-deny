@@ -86,9 +86,14 @@ Your Nginx Proxy Manager access list is now updated with new deny rules and full
 
 All paths default to the repository root when unset, so existing `git clone` installs are unchanged:
 
-- `CONFIG_DIR` — Directory containing `.env` (must be passed via environment; default: repo root)
+- `CONFIG_DIR` — Directory containing `.env` (default: repo root)
 - `STATE_DIR` — Directory containing `blocklist.db`, `blocklist_backups/`, `access_list_backups/`, and `.apply_pending_<id>` (default: repo root)
 - `LOG_DIR` — Directory containing `pipeline_status.log` and `logs.txt` (default: repo root)
+
+Set these in the process environment only; defining any of them in `.env` is an error. An
+override must be an absolute path to an existing directory (`STATE_DIR` and `LOG_DIR` also
+writable); scripts never create it. Manual runs (revoke, import, rollback, etc.) need the same
+variables as cron, or they act on the repo-root defaults.
 
 ### `.env` format
 
@@ -170,11 +175,11 @@ To revert without losing IPs added after cutover:
 2. Export active IPs from `blocklist.db` into a private directory outside the repo (the database holds log lines, so avoid shared paths like `/tmp`):
    ```bash
    mkdir -m 700 "$HOME/blocklist-wayback"
-   sqlite3 blocklist.db "SELECT ip FROM blocklist WHERE revoked_at = '' ORDER BY ip;" > "$HOME/blocklist-wayback/active_ips_export.txt"
+   sqlite3 "${STATE_DIR:-.}/blocklist.db" "SELECT ip FROM blocklist WHERE revoked_at = '' ORDER BY ip;" > "$HOME/blocklist-wayback/active_ips_export.txt"
    ```
 3. Move the database, any `blocklist.db-*` sidecars, and the copies out of the repo. Reverting also reverts `.gitignore`, and a leftover `blocklist.db` blocks a later import:
    ```bash
-   mv blocklist.db* blocklist_backups "$HOME/blocklist-wayback/"
+   mv "${STATE_DIR:-.}"/blocklist.db* "${STATE_DIR:-.}/blocklist_backups" "$HOME/blocklist-wayback/"
    ```
 4. Revert the repo checkout to the pre-SQLite commit.
 5. Restore `client_ips.txt` from the export (`cp "$HOME/blocklist-wayback/active_ips_export.txt" client_ips.txt`).
@@ -213,7 +218,7 @@ bash bin/rollback_access_list.sh ./access_list_backups/access_list_2_20260410_12
 ## Backups & safety
 
 - **Auto-backup on update**: When `bin/ngnix.sh` is going to write (and on every `--dry-run`), it saves the full current access list to `access_list_backups/` with timestamp. A run with no changes writes nothing.
-- **Unfinished update**: `.apply_pending_<ACCESS_LIST_ID>` at the repo root means an update was sent but not confirmed, so deny rules may not be enforced yet. The next Apply re-sends it, and the file clears itself once that succeeds.
+- **Unfinished update**: `.apply_pending_<ACCESS_LIST_ID>` in `STATE_DIR` means an update was sent but not confirmed, so deny rules may not be enforced yet. The next Apply re-sends it, and the file clears itself once that succeeds.
 - **Safety backup before restore**: When `bin/rollback_access_list.sh` runs, it saves current state before restoring from backup.
 - **Default restore target**: With no argument, rollback restores the newest Apply backup. `*_dry_run_*` backups and `*_before_rollback_*` safety snapshots are skipped; pass one explicitly to restore it. Rollback also dedupes rules and blanks passwords.
 - **Rule order on restore**: Rollback restores the backup's original order. Older backups may put allow rules before deny rules; check the order after restoring.
@@ -233,6 +238,12 @@ Or every 30 minutes:
 
 ```bash
 */30 * * * * cd /path/to/scripts && bash bin/main.sh >> logs/main.log 2>&1
+```
+
+With custom paths (the directories must already exist):
+
+```bash
+0 * * * * cd /path/to/scripts && CONFIG_DIR=/etc/npm-deny STATE_DIR=/var/lib/npm-deny LOG_DIR=/var/log/npm-deny bash bin/main.sh >> logs/main.log 2>&1
 ```
 
 ## Important notes

@@ -33,11 +33,11 @@ check_dependencies() {
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
-CONFIG_DIR="${CONFIG_DIR:-$REPO_ROOT}"
-OUTPUT_FILE=""
-DB_FILE=""
-DB_BACKUP_DIR=""
-STATUS_LOG=""
+resolve_paths "$REPO_ROOT" || exit 1
+OUTPUT_FILE="$LOG_DIR/logs.txt"
+DB_FILE=$(blocklist_db_path "$STATE_DIR")
+DB_BACKUP_DIR=$(blocklist_db_backup_dir "$STATE_DIR")
+STATUS_LOG="$LOG_DIR/pipeline_status.log"
 
 print_usage() {
   echo "Usage: $(basename "$0") [log_file]"
@@ -118,13 +118,6 @@ main() {
     fi
     fetch_adapter=fetch_from_docker
   fi
-
-  STATE_DIR="${STATE_DIR:-$REPO_ROOT}"
-  LOG_DIR="${LOG_DIR:-$REPO_ROOT}"
-  OUTPUT_FILE="$LOG_DIR/logs.txt"
-  DB_FILE=$(blocklist_db_path "$STATE_DIR")
-  DB_BACKUP_DIR=$(blocklist_db_backup_dir "$STATE_DIR")
-  STATUS_LOG="$LOG_DIR/pipeline_status.log"
 
   blocklist_db_require_exists "$DB_FILE" || return 1
 

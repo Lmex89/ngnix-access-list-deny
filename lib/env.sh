@@ -1,8 +1,32 @@
 #!/usr/bin/env bash
 # lib/env.sh - .env loading and validation (no shell expansion)
-# Sourced by ngnix.sh, rollback_access_list.sh, logs_reader_access_list.sh and
-# revoke_ip.sh.
+# Sourced by every script in bin/.
 # Does NOT pin PATH (that lives in lib/npm_client.sh).
+
+# Default CONFIG_DIR, STATE_DIR and LOG_DIR (process environment only) to the
+# repo root. An override must be an absolute path to an existing directory;
+# STATE_DIR and LOG_DIR must also be writable.
+# Usage: resolve_paths <repo_root>
+resolve_paths() {
+  local repo_root="$1" name value
+  # Literal assignments so ShellCheck sees them in the calling scripts.
+  CONFIG_DIR="${CONFIG_DIR:-$repo_root}"
+  STATE_DIR="${STATE_DIR:-$repo_root}"
+  LOG_DIR="${LOG_DIR:-$repo_root}"
+  for name in CONFIG_DIR STATE_DIR LOG_DIR; do
+    value="${!name}"
+    if [[ "$value" != "$repo_root" ]]; then
+      if [[ "$value" != /* || ! -d "$value" ]]; then
+        echo "Error: $name must be an absolute path to an existing directory, got '$value'" >&2
+        return 1
+      fi
+      if [[ "$name" != CONFIG_DIR && ! -w "$value" ]]; then
+        echo "Error: $name is not writable: $value" >&2
+        return 1
+      fi
+    fi
+  done
+}
 
 # Load KEY=VALUE lines from a file without any shell expansion.
 # Blank lines and comments are skipped; any other line returns 1.
@@ -29,6 +53,11 @@ load_env_file() {
     value="${value#${value%%[![:space:]]*}}"
     value="${value%${value##*[![:space:]]}}"
 
+    if [[ "$key" =~ ^(CONFIG|STATE|LOG)_DIR$ ]]; then
+      echo "Error: $key cannot be set in $env_file; set it in the process environment" >&2
+      return 1
+    fi
+
     if [[ "$value" =~ ^\".*\"$ || "$value" =~ ^\'.*\'$ ]]; then
       value="${value:1:${#value}-2}"
     fi
@@ -49,12 +78,12 @@ validate_env() {
   done
 }
 
-# Require <script_dir>/.env, load it, and validate the required variables.
-# Usage: init_env <script_dir> VAR [VAR...]
+# Require <config_dir>/.env, load it, and validate the required variables.
+# Usage: init_env <config_dir> VAR [VAR...]
 init_env() {
-  local script_dir="$1"
+  local config_dir="$1"
   shift
-  local env_file="$script_dir/.env"
+  local env_file="$config_dir/.env"
 
   if [[ ! -f "$env_file" ]]; then
     echo "Error: .env file not found at $env_file" >&2
@@ -62,7 +91,7 @@ init_env() {
     return 1
   fi
 
-  load_env_file "$env_file"
+  load_env_file "$env_file" || return 1
   validate_env "$@"
 }
 

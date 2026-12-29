@@ -133,7 +133,7 @@ tests/        # Test suite
 docs/         # Documentation
 ```
 
-Runtime state (`.env`, `blocklist.db`, `blocklist_backups/`, `logs.txt`, `pipeline_status.log`, `access_list_backups/`) lives in the repo root.
+Runtime state (`.env`, `blocklist.db`, `blocklist_backups/`, `logs.txt`, `pipeline_status.log`, `access_list_backups/`) lives in the repo root by default; `CONFIG_DIR`, `STATE_DIR` and `LOG_DIR` in the process environment override it (see `resolve_paths` in `lib/env.sh`).
 
 ## Further Reading
 

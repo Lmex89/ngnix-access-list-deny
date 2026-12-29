@@ -15,8 +15,7 @@ source "$REPO_ROOT/lib/blocklist_db.sh"
 # ---------------------------------------------------------------------------
 # Configurable paths (default to repository root)
 # ---------------------------------------------------------------------------
-STATE_DIR="${STATE_DIR:-$REPO_ROOT}"
-LOG_DIR="${LOG_DIR:-$REPO_ROOT}"
+resolve_paths "$REPO_ROOT" || exit 1
 DB_FILE=$(blocklist_db_path "$STATE_DIR")
 DB_BACKUP_DIR=$(blocklist_db_backup_dir "$STATE_DIR")
 STATUS_LOG="$LOG_DIR/pipeline_status.log"

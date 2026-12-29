@@ -45,5 +45,5 @@ These stay at the repo root — no changes needed:
 ## Compatibility notes
 
 - `main.sh` still probes for both `nignix.sh` and `ngnix.sh` (in `bin/`), so the typo-naming compatibility is preserved.
-- All scripts resolve paths relative to their own location via `SCRIPT_DIR`, then use `SCRIPT_DIR/..` to reach the repo root for `lib/`, `.env`, `blocklist.db`, etc.
+- All scripts resolve paths relative to their own location via `SCRIPT_DIR`, then use `SCRIPT_DIR/..` to reach the repo root for `lib/`, and by default for `.env`, `blocklist.db`, etc. (override with `CONFIG_DIR`, `STATE_DIR`, `LOG_DIR`; see `docs/README.md`).
 - `scripts/lint.sh` discovers shell files via `find` — no changes needed.

@@ -51,7 +51,7 @@ developing, run only the affected class (e.g.
 `bash scripts/lint.sh` once. Run `tests/test_lint.py` only when `scripts/lint.sh` changes.
 Do not re-run checks that already passed on the same code.
 
-Fixture mode still requires `.env` to exist (any `KEY=VALUE` content works) and `blocklist.db`
+Fixture mode still requires `$CONFIG_DIR/.env` to exist (any `KEY=VALUE` content works) and `blocklist.db`
 to exist, needs no Docker variables, and does not touch `logs.txt`; it **does** insert new
 IPs into the repo's `blocklist.db`, so use a temp copy of the repo when testing. Fixture
 lines look like `[Client 203.0.113.9] denied`.
@@ -97,7 +97,7 @@ lines look like `[Client 203.0.113.9] denied`.
   JSON, saves current state as a safety snapshot, then `PUT`s with password blanking,
   allow-all preservation, dedupe, and the backup's original client order (no deny-first
   sort). No dry-run.
-- Shared modules in `lib/`: `env.sh` (strict `.env` loader/validation, `log_status`; no
+- Shared modules in `lib/`: `env.sh` (strict `.env` loader/validation, `resolve_paths`, `log_status`; no
   PATH pinning), `npm_client.sh` (PATH pin for cron, curl timeouts `NPM_CONNECT_TIMEOUT`/
   `NPM_MAX_TIME` default 10s/30s, HTTP-only auth/GET/PUT; depends on `env.sh`),
   `backup_naming.sh` (single backup naming, writing, selection, and shared
@@ -114,10 +114,14 @@ lines look like `[Client 203.0.113.9] denied`.
 - `api_request` resets `HTTP_CODE`/`BODY` each call and logs curl failures; callers must
   propagate failures (`|| return 1` / `|| exit 1`), never rely on `set -e` inside `$(…)`.
 - Scripts resolve `SCRIPT_DIR`/`REPO_ROOT` themselves, so cwd does not matter. Each loads
-  `<repo>/.env` with `load_env_file` (not `source`): no shell expansion, and any non-blank,
+  `$CONFIG_DIR/.env` with `load_env_file` (not `source`): no shell expansion, and any non-blank,
   non-comment line not matching `KEY=VALUE` (including `export KEY=…`) aborts with
   `Malformed line`. Adding a required variable means adding it to that script's
-  `init_env "$REPO_ROOT" …` call.
+  `init_env "$CONFIG_DIR" …` call.
+- Path variables `CONFIG_DIR`, `STATE_DIR`, `LOG_DIR` (default: repo root) come from the process
+  environment only; `.env` defining one is an error. Every script calls
+  `resolve_paths "$REPO_ROOT" || exit 1` before `init_env` or any write; overrides must be
+  absolute, existing directories (state and log also writable).
 - Required variables: Reader (Docker mode): `DOCKER_CONTAINER_NAME`, `DOCKER_CONTAINER_LOG`,
   `FILTER_PATTERN`, `LINES_TO_READ`. Apply/Rollback: `NPM_URL`, `NPM_EMAIL`, `NPM_PASSWORD`,
   `ACCESS_LIST_ID`.

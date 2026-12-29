@@ -8,7 +8,7 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 source "$REPO_ROOT/lib/npm_client.sh"
 source "$REPO_ROOT/lib/env.sh"
 
-LOG_DIR="${LOG_DIR:-$REPO_ROOT}"
+resolve_paths "$REPO_ROOT" || exit 1
 export STATUS_LOG="$LOG_DIR/pipeline_status.log"
 
 log_reader_script="$SCRIPT_DIR/logs_reader_access_list.sh"

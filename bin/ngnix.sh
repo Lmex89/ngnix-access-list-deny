@@ -14,14 +14,12 @@ source "$REPO_ROOT/lib/payload_builder.sh"
 source "$REPO_ROOT/lib/ipv4_validator.sh"
 source "$REPO_ROOT/lib/blocklist.sh"
 source "$REPO_ROOT/lib/blocklist_db.sh"
-CONFIG_DIR="${CONFIG_DIR:-$REPO_ROOT}"
+resolve_paths "$REPO_ROOT" || exit 1
 init_env "$CONFIG_DIR" NPM_URL NPM_EMAIL NPM_PASSWORD ACCESS_LIST_ID
 
 # ---------------------------------------------------------------------------
 # Script-specific paths
 # ---------------------------------------------------------------------------
-STATE_DIR="${STATE_DIR:-$REPO_ROOT}"
-LOG_DIR="${LOG_DIR:-$REPO_ROOT}"
 DB_FILE=$(blocklist_db_path "$STATE_DIR")
 BACKUP_DIR="$STATE_DIR/access_list_backups"
 STATUS_LOG="$LOG_DIR/pipeline_status.log"
