@@ -12,9 +12,10 @@ source "$REPO_ROOT/lib/blocklist.sh"
 source "$REPO_ROOT/lib/blocklist_db.sh"
 
 # ---------------------------------------------------------------------------
-# Fixed paths at repository root
+# Configurable state path (defaults to repository root)
 # ---------------------------------------------------------------------------
-DB_FILE=$(blocklist_db_path "$REPO_ROOT")
+STATE_DIR="${STATE_DIR:-$REPO_ROOT}"
+DB_FILE=$(blocklist_db_path "$STATE_DIR")
 DEFAULT_SOURCE_FILE="$REPO_ROOT/client_ips.txt"
 
 print_usage() {

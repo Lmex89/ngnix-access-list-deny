@@ -696,6 +696,100 @@ class AccessListUpdateTest(FailurePathsMixin, unittest.TestCase):
             ],
         })
 
+    def test_custom_paths_preserve_apply_invariants_and_isolate_repo_root(self):
+        config_dir = self.directory / "etc"
+        state_dir = self.directory / "var-lib"
+        log_dir = self.directory / "var-log"
+        config_dir.mkdir()
+        state_dir.mkdir()
+        log_dir.mkdir()
+        (self.directory / ".env").rename(config_dir / ".env")
+        seed_blocklist_db(state_dir / "blocklist.db", ["203.0.113.7", "198.51.100.1", "198.51.100.1"])
+
+        result = subprocess.run(
+            ["bash", str(self.directory / "bin" / "ngnix.sh")],
+            capture_output=True, text=True, timeout=10,
+            env={
+                **os.environ,
+                "CONFIG_DIR": str(config_dir),
+                "STATE_DIR": str(state_dir),
+                "LOG_DIR": str(log_dir),
+            },
+        )
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertEqual(len(self.updates), 1)
+        update = self.updates[0]
+        self.assertEqual(update["items"], [{"username": "test-user", "password": ""}])
+        self.assertEqual(update["clients"], [
+            {"directive": "deny", "address": "198.51.100.1"},
+            {"directive": "deny", "address": "203.0.113.7"},
+            {"directive": "allow", "address": "0.0.0.0/0"},
+            {"directive": "allow", "address": "all"},
+        ])
+        self.assertEqual(len(list((state_dir / "access_list_backups").glob("access_list_2_*.json"))), 1)
+        self.assertIn("Updated 1 IP(s)", (log_dir / "pipeline_status.log").read_text())
+        self.assertFalse((self.directory / "blocklist.db").exists())
+        self.assertFalse((self.directory / "access_list_backups").exists())
+        self.assertFalse((self.directory / "pipeline_status.log").exists())
+
+    def test_custom_state_dir_ignores_repo_root_blocklist_and_fails_without_put(self):
+        config_dir = self.directory / "etc"
+        state_dir = self.directory / "var-lib"
+        log_dir = self.directory / "var-log"
+        config_dir.mkdir()
+        state_dir.mkdir()
+        log_dir.mkdir()
+        (self.directory / ".env").rename(config_dir / ".env")
+        # Decoy DB in repo root must NOT be read when STATE_DIR is set.
+        seed_blocklist_db(self.directory / "blocklist.db", ["198.51.100.1"])
+
+        result = subprocess.run(
+            ["bash", str(self.directory / "bin" / "ngnix.sh")],
+            capture_output=True, text=True, timeout=10,
+            env={
+                **os.environ,
+                "CONFIG_DIR": str(config_dir),
+                "STATE_DIR": str(state_dir),
+                "LOG_DIR": str(log_dir),
+            },
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.updates, [])
+        self.assertFalse((state_dir / "blocklist.db").exists())
+        self.assertIn("Blocklist database not found", result.stderr)
+        self.assertIn(str(state_dir / "blocklist.db"), (log_dir / "pipeline_status.log").read_text())
+
+    def test_custom_state_dir_uses_its_own_pending_marker(self):
+        config_dir = self.directory / "etc"
+        state_dir = self.directory / "var-lib"
+        log_dir = self.directory / "var-log"
+        config_dir.mkdir()
+        state_dir.mkdir()
+        log_dir.mkdir()
+        (self.directory / ".env").rename(config_dir / ".env")
+        self.current["clients"] = [
+            {"directive": "deny", "address": "198.51.100.1"},
+            {"directive": "allow", "address": "all"},
+        ]
+        seed_blocklist_db(state_dir / "blocklist.db", ["198.51.100.1"])
+        marker = state_dir / ".apply_pending_2"
+        marker.touch()
+
+        result = subprocess.run(
+            ["bash", str(self.directory / "bin" / "ngnix.sh")],
+            capture_output=True, text=True, timeout=10,
+            env={
+                **os.environ,
+                "CONFIG_DIR": str(config_dir),
+                "STATE_DIR": str(state_dir),
+                "LOG_DIR": str(log_dir),
+            },
+        )
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertEqual(len(self.updates), 1)
+        self.assertFalse(marker.exists())
+        self.assertFalse((self.directory / ".apply_pending_2").exists())
+
 
 class RollbackTest(FailurePathsMixin, unittest.TestCase):
     """Harness for rollback_access_list.sh against a mock NPM."""
@@ -1048,6 +1142,51 @@ class RollbackTest(FailurePathsMixin, unittest.TestCase):
         self.assertEqual(self.updates, [])
         self.assertIn("not valid JSON", self.status_log_text())
 
+    def test_custom_paths_resolve_backup_save_safety_snapshot_and_preserve_invariants(self):
+        config_dir = self.directory / "etc"
+        state_dir = self.directory / "var-lib"
+        log_dir = self.directory / "var-log"
+        config_dir.mkdir()
+        (state_dir / "access_list_backups").mkdir(parents=True)
+        log_dir.mkdir()
+        (self.directory / ".env").rename(config_dir / ".env")
+
+        # Decoy backup left in repo root must NOT be picked.
+        custom_backup = {
+            "name": "block-up",
+            "satisfy_any": True,
+            "pass_auth": True,
+            "items": [{"username": "admin", "password": "masked"}],
+            "clients": [
+                {"directive": "allow", "address": "all"},
+                {"directive": "deny", "address": "10.0.0.99"},
+                {"directive": "deny", "address": "10.0.0.99"},
+            ],
+        }
+        (state_dir / "access_list_backups" / "access_list_2_20260201_120000.json").write_text(
+            json.dumps(custom_backup, indent=2)
+        )
+
+        result = self.run_script(env_extra={
+            "CONFIG_DIR": str(config_dir),
+            "STATE_DIR": str(state_dir),
+            "LOG_DIR": str(log_dir),
+        })
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertEqual(len(self.updates), 1)
+        update = self.updates[0]
+        self.assertEqual(update["items"], [{"username": "admin", "password": ""}])
+        # Original order preserved (allow all before deny), duplicate removed.
+        self.assertEqual(update["clients"], [
+            {"directive": "allow", "address": "all"},
+            {"directive": "deny", "address": "10.0.0.99"},
+        ])
+        safety = list((state_dir / "access_list_backups").glob("access_list_2_before_rollback_*.json"))
+        self.assertEqual(len(safety), 1)
+        self.assertIn("Restored access list 2", (log_dir / "pipeline_status.log").read_text())
+        self.assertEqual(list((self.directory / "access_list_backups").glob("*_before_rollback*")), [])
+        self.assertFalse((self.directory / "pipeline_status.log").exists())
+
 
 class ScrapeTest(unittest.TestCase):
     """Harness for logs_reader_access_list.sh with fixture log files, no Docker."""
@@ -1154,7 +1293,7 @@ class ScrapeTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, msg=result.stderr)
         self.assertIn("203.0.113.5", query_blocklist_rows(self.db_path))
 
-    def run_scrape_with_fake_docker(self, inspect_script, exec_script):
+    def run_scrape_with_fake_docker(self, inspect_script, exec_script, env_extra=None):
         # Fake docker on PATH; each argument is a bash snippet for that subcommand.
         fake_bin = self.directory / "fake_bin"
         fake_bin.mkdir(exist_ok=True)
@@ -1168,7 +1307,7 @@ class ScrapeTest(unittest.TestCase):
             "fi\n"
         )
         fake_docker.chmod(0o755)
-        env = {**os.environ, "PATH": f"{fake_bin}:{os.environ['PATH']}"}
+        env = {**os.environ, "PATH": f"{fake_bin}:{os.environ['PATH']}", **(env_extra or {})}
         return subprocess.run(
             ["bash", str(self.directory / "bin" / "logs_reader_access_list.sh")],
             capture_output=True, text=True, timeout=10,
@@ -1508,6 +1647,35 @@ class ScrapeTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertNotIn("No valid client IPs found", result.stderr)
 
+    def test_scrape_custom_paths_isolate_config_state_and_logs(self):
+        config_dir = self.directory / "etc"
+        state_dir = self.directory / "var-lib"
+        log_dir = self.directory / "var-log"
+        config_dir.mkdir()
+        state_dir.mkdir()
+        log_dir.mkdir()
+        (self.directory / ".env").rename(config_dir / ".env")
+        custom_db = state_dir / "blocklist.db"
+        seed_blocklist_db(custom_db)
+
+        result = self.run_scrape_with_fake_docker(
+            self.RUNNING,
+            "echo '[Client 10.0.0.42] denied'; exit 0",
+            env_extra={
+                "CONFIG_DIR": str(config_dir),
+                "STATE_DIR": str(state_dir),
+                "LOG_DIR": str(log_dir),
+            },
+        )
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertEqual((log_dir / "logs.txt").read_text(), "[Client 10.0.0.42] denied\n")
+        self.assertEqual(set(query_blocklist_rows(custom_db).keys()), {"10.0.0.42"})
+        self.assertEqual(len(list((state_dir / "blocklist_backups").glob("blocklist_*.db"))), 1)
+        # Repo root DB/backup/logs stay untouched.
+        self.assertEqual(query_blocklist_rows(self.db_path), {})
+        self.assertFalse(self.backup_dir.exists())
+        self.assertFalse((self.directory / "logs.txt").exists())
+
 
 class ConfigLoaderTest(unittest.TestCase):
     """Tests for lib/env.sh edge cases."""
@@ -1679,6 +1847,40 @@ class MainPipelineTest(unittest.TestCase):
         result, status = self.run_main(0, 1)
         self.assertEqual(result.returncode, 1)
         self.assertIn("ERROR: ngnix.sh failed", status)
+
+    def test_custom_paths_log_status_and_propagate_to_children(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            config_dir = directory / "etc"
+            state_dir = directory / "var-lib"
+            log_dir = directory / "var-log"
+            config_dir.mkdir()
+            state_dir.mkdir()
+            log_dir.mkdir()
+            setup_sandbox(directory, REPO_ROOT / "bin" / "main.sh")
+            bin_dir = directory / "bin"
+            for name in ("logs_reader_access_list.sh", "ngnix.sh"):
+                (bin_dir / name).write_text(
+                    "#!/usr/bin/env bash\n"
+                    f"printf '%s:%s|%s|%s\\n' '{name}' \"$CONFIG_DIR\" \"$STATE_DIR\" \"$LOG_DIR\" >> \"$STATUS_LOG\"\n"
+                )
+            result = subprocess.run(
+                ["bash", str(bin_dir / "main.sh")],
+                capture_output=True, text=True, timeout=10,
+                env={
+                    **os.environ,
+                    "CONFIG_DIR": str(config_dir),
+                    "STATE_DIR": str(state_dir),
+                    "LOG_DIR": str(log_dir),
+                },
+            )
+            self.assertEqual(result.returncode, 0, msg=result.stderr)
+            status = (log_dir / "pipeline_status.log").read_text()
+            expected_vars = f"{config_dir}|{state_dir}|{log_dir}"
+            self.assertIn(f"logs_reader_access_list.sh:{expected_vars}", status)
+            self.assertIn(f"ngnix.sh:{expected_vars}", status)
+            self.assertIn("Pipeline completed successfully", status)
+            self.assertFalse((directory / "pipeline_status.log").exists())
 
 
 def run_bash(script, *modules, strict=True, input=None):
@@ -2351,6 +2553,18 @@ class BlocklistImportTest(unittest.TestCase):
         self.assertFalse(self.db_path.exists())
         self.assertEqual(list(self.directory.glob("blocklist.db.import.*")), [])
 
+    def test_import_creates_database_in_custom_state_dir(self):
+        state_dir = self.directory / "var-lib"
+        state_dir.mkdir()
+        source = self.directory / "client_ips.txt"
+        source.write_text("198.51.100.7\n203.0.113.9\n")
+
+        result = self.run_import(env_extra={"STATE_DIR": str(state_dir)})
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        custom_db = state_dir / "blocklist.db"
+        self.assertEqual(set(query_blocklist_rows(custom_db).keys()), {"198.51.100.7", "203.0.113.9"})
+        self.assertFalse(self.db_path.exists())
+
 
 class RevokeIpTest(unittest.TestCase):
     """Harness for bin/revoke_ip.sh (soft revocation of one Client IP)."""
@@ -2464,6 +2678,33 @@ class RevokeIpTest(unittest.TestCase):
         backups = sorted(self.backup_dir.glob("blocklist_*.db"))
         self.assertEqual(len(backups), 30)
         self.assertFalse(oldest.exists())
+
+    def test_revoke_uses_custom_state_and_log_dirs(self):
+        state_dir = self.directory / "var-lib"
+        log_dir = self.directory / "var-log"
+        state_dir.mkdir()
+        log_dir.mkdir()
+        custom_db = state_dir / "blocklist.db"
+        seed_blocklist_db(custom_db, ["203.0.113.5"])
+        # Decoy DB in repo root must remain active.
+        seed_blocklist_db(self.db_path, ["203.0.113.5"])
+
+        result = subprocess.run(
+            ["bash", str(self.directory / "bin" / "revoke_ip.sh"), "203.0.113.5"],
+            capture_output=True, text=True, timeout=10,
+            env={
+                **os.environ,
+                "STATE_DIR": str(state_dir),
+                "LOG_DIR": str(log_dir),
+            },
+        )
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertNotEqual(query_blocklist_rows(custom_db)["203.0.113.5"]["revoked_at"], "")
+        self.assertEqual(len(list((state_dir / "blocklist_backups").glob("blocklist_*.db"))), 1)
+        self.assertIn("Revoked IP 203.0.113.5", (log_dir / "pipeline_status.log").read_text())
+        self.assertEqual(query_blocklist_rows(self.db_path)["203.0.113.5"]["revoked_at"], "")
+        self.assertFalse(self.backup_dir.exists())
+        self.assertFalse((self.directory / "pipeline_status.log").exists())
 
 
 if __name__ == "__main__":

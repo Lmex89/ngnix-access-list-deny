@@ -82,6 +82,14 @@ Your Nginx Proxy Manager access list is now updated with new deny rules and full
 - `FILTER_PATTERN` — Regex to match suspicious entries; example: `bot|crawl|wp|env|.git|config.js|aws|docker`
 - `LINES_TO_READ` — Number of recent log lines to process in each run (e.g., `200`)
 
+### Paths (optional)
+
+All paths default to the repository root when unset, so existing `git clone` installs are unchanged:
+
+- `CONFIG_DIR` — Directory containing `.env` (must be passed via environment; default: repo root)
+- `STATE_DIR` — Directory containing `blocklist.db`, `blocklist_backups/`, `access_list_backups/`, and `.apply_pending_<id>` (default: repo root)
+- `LOG_DIR` — Directory containing `pipeline_status.log` and `logs.txt` (default: repo root)
+
 ### `.env` format
 
 Every non-blank, non-comment line must be `KEY=VALUE` (optional surrounding quotes are stripped;

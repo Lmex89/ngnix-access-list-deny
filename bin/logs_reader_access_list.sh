@@ -33,10 +33,11 @@ check_dependencies() {
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
-OUTPUT_FILE="$REPO_ROOT/logs.txt"
-DB_FILE=$(blocklist_db_path "$REPO_ROOT")
-DB_BACKUP_DIR=$(blocklist_db_backup_dir "$REPO_ROOT")
-STATUS_LOG="$REPO_ROOT/pipeline_status.log"
+CONFIG_DIR="${CONFIG_DIR:-$REPO_ROOT}"
+OUTPUT_FILE=""
+DB_FILE=""
+DB_BACKUP_DIR=""
+STATUS_LOG=""
 
 print_usage() {
   echo "Usage: $(basename "$0") [log_file]"
@@ -107,16 +108,23 @@ main() {
 
   if [[ $# -gt 0 ]]; then
     # File mode: the fixture file needs no config beyond .env itself.
-    init_env "$REPO_ROOT"
+    init_env "$CONFIG_DIR"
     fetch_adapter=fetch_from_file
   else
-    init_env "$REPO_ROOT" DOCKER_CONTAINER_NAME DOCKER_CONTAINER_LOG FILTER_PATTERN LINES_TO_READ
+    init_env "$CONFIG_DIR" DOCKER_CONTAINER_NAME DOCKER_CONTAINER_LOG FILTER_PATTERN LINES_TO_READ
     if ! [[ "$LINES_TO_READ" =~ ^0*[1-9][0-9]*$ ]]; then
       echo "Error: LINES_TO_READ must be a positive integer, got '$LINES_TO_READ'" >&2
       return 1
     fi
     fetch_adapter=fetch_from_docker
   fi
+
+  STATE_DIR="${STATE_DIR:-$REPO_ROOT}"
+  LOG_DIR="${LOG_DIR:-$REPO_ROOT}"
+  OUTPUT_FILE="$LOG_DIR/logs.txt"
+  DB_FILE=$(blocklist_db_path "$STATE_DIR")
+  DB_BACKUP_DIR=$(blocklist_db_backup_dir "$STATE_DIR")
+  STATUS_LOG="$LOG_DIR/pipeline_status.log"
 
   blocklist_db_require_exists "$DB_FILE" || return 1
 

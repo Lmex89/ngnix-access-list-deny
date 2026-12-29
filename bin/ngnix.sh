@@ -14,14 +14,17 @@ source "$REPO_ROOT/lib/payload_builder.sh"
 source "$REPO_ROOT/lib/ipv4_validator.sh"
 source "$REPO_ROOT/lib/blocklist.sh"
 source "$REPO_ROOT/lib/blocklist_db.sh"
-init_env "$REPO_ROOT" NPM_URL NPM_EMAIL NPM_PASSWORD ACCESS_LIST_ID
+CONFIG_DIR="${CONFIG_DIR:-$REPO_ROOT}"
+init_env "$CONFIG_DIR" NPM_URL NPM_EMAIL NPM_PASSWORD ACCESS_LIST_ID
 
 # ---------------------------------------------------------------------------
 # Script-specific paths
 # ---------------------------------------------------------------------------
-DB_FILE=$(blocklist_db_path "$REPO_ROOT")
-BACKUP_DIR="$REPO_ROOT/access_list_backups"
-STATUS_LOG="$REPO_ROOT/pipeline_status.log"
+STATE_DIR="${STATE_DIR:-$REPO_ROOT}"
+LOG_DIR="${LOG_DIR:-$REPO_ROOT}"
+DB_FILE=$(blocklist_db_path "$STATE_DIR")
+BACKUP_DIR="$STATE_DIR/access_list_backups"
+STATUS_LOG="$LOG_DIR/pipeline_status.log"
 
 # ---------------------------------------------------------------------------
 # Main
@@ -29,7 +32,7 @@ STATUS_LOG="$REPO_ROOT/pipeline_status.log"
 main() {
   local dry_run=false
   local backup_file
-  local pending_marker="$REPO_ROOT/.apply_pending_${ACCESS_LIST_ID}"
+  local pending_marker="$STATE_DIR/.apply_pending_${ACCESS_LIST_ID}"
   if [[ "${1:-}" == "--dry-run" ]]; then
     dry_run=true
   elif [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then

@@ -10,7 +10,7 @@
 # log_status from lib/env.sh (their callers source those too).
 # Never calls exit.
 
-# Fixed locations under the repository root.
+# Locations under the given state directory (repo root by default).
 blocklist_db_path() {
   printf '%s/blocklist.db' "$1"
 }
