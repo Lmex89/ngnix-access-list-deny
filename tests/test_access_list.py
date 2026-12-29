@@ -10,6 +10,7 @@ import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -44,6 +45,26 @@ def setup_sandbox(directory, *scripts):
         for script in scripts:
             shutil.copy(script, bin_dir / script.name)
     shutil.copytree(REPO_ROOT / "lib", directory / "lib")
+
+
+def make_custom_paths(directory):
+    """Create etc/, var-lib/ and var-log/, move .env to etc/, return the env overrides."""
+    paths = {"CONFIG_DIR": directory / "etc", "STATE_DIR": directory / "var-lib",
+             "LOG_DIR": directory / "var-log"}
+    for path in paths.values():
+        path.mkdir()
+    if (directory / ".env").exists():
+        (directory / ".env").rename(paths["CONFIG_DIR"] / ".env")
+    return {name: str(path) for name, path in paths.items()}
+
+
+def bad_path_overrides(directory):
+    """(variable, env) pairs that every script must reject before writing anything."""
+    # Relative path to an existing temp dir: rejected only for being relative.
+    return (
+        ("LOG_DIR", {"LOG_DIR": str(directory / "missing")}),
+        ("STATE_DIR", {"STATE_DIR": os.path.relpath(directory)}),
+    )
 
 
 def make_npm_handler(state):
@@ -696,6 +717,89 @@ class AccessListUpdateTest(FailurePathsMixin, unittest.TestCase):
             ],
         })
 
+    def test_custom_paths_preserve_apply_invariants_and_isolate_repo_root(self):
+        env = make_custom_paths(self.directory)
+        state_dir = self.directory / "var-lib"
+        log_dir = self.directory / "var-log"
+        seed_blocklist_db(state_dir / "blocklist.db", ["203.0.113.7", "198.51.100.1", "198.51.100.1"])
+
+        result = subprocess.run(
+            ["bash", str(self.directory / "bin" / "ngnix.sh")],
+            capture_output=True, text=True, timeout=10,
+            env={**os.environ, **env},
+        )
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertEqual(len(self.updates), 1)
+        update = self.updates[0]
+        self.assertEqual(update["items"], [{"username": "test-user", "password": ""}])
+        self.assertEqual(update["clients"], [
+            {"directive": "deny", "address": "198.51.100.1"},
+            {"directive": "deny", "address": "203.0.113.7"},
+            {"directive": "allow", "address": "0.0.0.0/0"},
+            {"directive": "allow", "address": "all"},
+        ])
+        self.assertEqual(len(list((state_dir / "access_list_backups").glob("access_list_2_*.json"))), 1)
+        self.assertIn("Updated 1 IP(s)", (log_dir / "pipeline_status.log").read_text())
+        self.assertFalse((self.directory / "blocklist.db").exists())
+        self.assertFalse((self.directory / "access_list_backups").exists())
+        self.assertFalse((self.directory / "pipeline_status.log").exists())
+
+    def test_custom_state_dir_ignores_repo_root_blocklist_and_fails_without_put(self):
+        env = make_custom_paths(self.directory)
+        state_dir = self.directory / "var-lib"
+        log_dir = self.directory / "var-log"
+        # Decoy DB in repo root must NOT be read when STATE_DIR is set.
+        seed_blocklist_db(self.directory / "blocklist.db", ["198.51.100.1"])
+
+        result = subprocess.run(
+            ["bash", str(self.directory / "bin" / "ngnix.sh")],
+            capture_output=True, text=True, timeout=10,
+            env={**os.environ, **env},
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.updates, [])
+        self.assertFalse((state_dir / "blocklist.db").exists())
+        self.assertIn("Blocklist database not found", result.stderr)
+        self.assertIn(str(state_dir / "blocklist.db"), (log_dir / "pipeline_status.log").read_text())
+
+    def test_custom_state_dir_uses_its_own_pending_marker(self):
+        env = make_custom_paths(self.directory)
+        state_dir = self.directory / "var-lib"
+        log_dir = self.directory / "var-log"
+        self.current["clients"] = [
+            {"directive": "deny", "address": "198.51.100.1"},
+            {"directive": "allow", "address": "all"},
+        ]
+        seed_blocklist_db(state_dir / "blocklist.db", ["198.51.100.1"])
+        marker = state_dir / ".apply_pending_2"
+        marker.touch()
+
+        result = subprocess.run(
+            ["bash", str(self.directory / "bin" / "ngnix.sh")],
+            capture_output=True, text=True, timeout=10,
+            env={**os.environ, **env},
+        )
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertEqual(len(self.updates), 1)
+        self.assertFalse(marker.exists())
+        self.assertFalse((self.directory / ".apply_pending_2").exists())
+
+    def test_env_file_defining_a_path_variable_fails_without_put(self):
+        original = (self.directory / ".env").read_text()
+        for name in ("CONFIG_DIR", "STATE_DIR", "LOG_DIR"):
+            with self.subTest(name=name):
+                (self.directory / ".env").write_text(f"{original}{name}={self.directory}\n")
+                result = self.run_script()
+                self.assert_fails_loudly(result)
+                self.assertIn(f"{name} cannot be set in", result.stderr)
+
+    def test_bad_path_override_fails_without_put(self):
+        for name, env in bad_path_overrides(self.directory):
+            with self.subTest(name=name):
+                result = self.run_script(env_extra=env)
+                self.assert_fails_loudly(result)
+                self.assertIn(f"{name} must be an absolute path", result.stderr)
+
 
 class RollbackTest(FailurePathsMixin, unittest.TestCase):
     """Harness for rollback_access_list.sh against a mock NPM."""
@@ -1048,6 +1152,76 @@ class RollbackTest(FailurePathsMixin, unittest.TestCase):
         self.assertEqual(self.updates, [])
         self.assertIn("not valid JSON", self.status_log_text())
 
+    def test_custom_paths_resolve_backup_save_safety_snapshot_and_preserve_invariants(self):
+        env = make_custom_paths(self.directory)
+        state_dir = self.directory / "var-lib"
+        log_dir = self.directory / "var-log"
+        (state_dir / "access_list_backups").mkdir()
+
+        custom_backup = {
+            "name": "block-up",
+            "satisfy_any": True,
+            "pass_auth": True,
+            "items": [{"username": "admin", "password": "masked"}],
+            "clients": [
+                {"directive": "allow", "address": "all"},
+                {"directive": "deny", "address": "10.0.0.99"},
+                {"directive": "deny", "address": "10.0.0.99"},
+            ],
+        }
+        (state_dir / "access_list_backups" / "access_list_2_20260201_120000.json").write_text(
+            json.dumps(custom_backup, indent=2)
+        )
+        # Newer decoy backup left in repo root must NOT be picked.
+        (self.directory / "access_list_backups" / "access_list_2_20260301_120000.json").write_text(
+            json.dumps(self.backup_fixture)
+        )
+
+        result = self.run_script(env_extra=env)
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertEqual(len(self.updates), 1)
+        update = self.updates[0]
+        self.assertEqual(update["items"], [{"username": "admin", "password": ""}])
+        # Original order preserved (allow all before deny), duplicate removed.
+        self.assertEqual(update["clients"], [
+            {"directive": "allow", "address": "all"},
+            {"directive": "deny", "address": "10.0.0.99"},
+        ])
+        safety = list((state_dir / "access_list_backups").glob("access_list_2_before_rollback_*.json"))
+        self.assertEqual(len(safety), 1)
+        self.assertIn("Restored access list 2", (log_dir / "pipeline_status.log").read_text())
+        self.assertEqual(list((self.directory / "access_list_backups").glob("*_before_rollback*")), [])
+        self.assertFalse((self.directory / "pipeline_status.log").exists())
+
+    def test_bad_path_override_fails_without_put(self):
+        for name, env in bad_path_overrides(self.directory):
+            with self.subTest(name=name):
+                result = self.run_script(env_extra=env)
+                self.assert_fails_loudly(result)
+                self.assertIn(f"{name} must be an absolute path", result.stderr)
+
+    def test_custom_paths_invalid_backup_fails_without_put(self):
+        env = make_custom_paths(self.directory)
+        backup_dir = self.directory / "var-lib" / "access_list_backups"
+        backup_dir.mkdir()
+        (backup_dir / "access_list_2_20260201_120000.json").write_text("not json")
+        result = self.run_script(env_extra=env)
+        self.assert_fails_loudly(result)
+        self.assertIn("not valid JSON", (self.directory / "var-log" / "pipeline_status.log").read_text())
+
+    def test_custom_paths_rollback_readds_allow_all(self):
+        env = make_custom_paths(self.directory)
+        backup_dir = self.directory / "var-lib" / "access_list_backups"
+        backup_dir.mkdir()
+        self.backup_fixture["clients"] = [{"directive": "deny", "address": "10.0.0.99"}]
+        (backup_dir / "access_list_2_20260201_120000.json").write_text(json.dumps(self.backup_fixture))
+        result = self.run_script(env_extra=env)
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertEqual(self.updates[0]["clients"], [
+            {"directive": "deny", "address": "10.0.0.99"},
+            {"directive": "allow", "address": "all"},
+        ])
+
 
 class ScrapeTest(unittest.TestCase):
     """Harness for logs_reader_access_list.sh with fixture log files, no Docker."""
@@ -1154,7 +1328,7 @@ class ScrapeTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, msg=result.stderr)
         self.assertIn("203.0.113.5", query_blocklist_rows(self.db_path))
 
-    def run_scrape_with_fake_docker(self, inspect_script, exec_script):
+    def run_scrape_with_fake_docker(self, inspect_script, exec_script, env_extra=None):
         # Fake docker on PATH; each argument is a bash snippet for that subcommand.
         fake_bin = self.directory / "fake_bin"
         fake_bin.mkdir(exist_ok=True)
@@ -1168,7 +1342,7 @@ class ScrapeTest(unittest.TestCase):
             "fi\n"
         )
         fake_docker.chmod(0o755)
-        env = {**os.environ, "PATH": f"{fake_bin}:{os.environ['PATH']}"}
+        env = {**os.environ, "PATH": f"{fake_bin}:{os.environ['PATH']}", **(env_extra or {})}
         return subprocess.run(
             ["bash", str(self.directory / "bin" / "logs_reader_access_list.sh")],
             capture_output=True, text=True, timeout=10,
@@ -1508,6 +1682,37 @@ class ScrapeTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertNotIn("No valid client IPs found", result.stderr)
 
+    def test_scrape_custom_paths_isolate_config_state_and_logs(self):
+        env = make_custom_paths(self.directory)
+        state_dir = self.directory / "var-lib"
+        log_dir = self.directory / "var-log"
+        custom_db = state_dir / "blocklist.db"
+        seed_blocklist_db(custom_db)
+
+        result = self.run_scrape_with_fake_docker(
+            self.RUNNING,
+            "echo '[Client 10.0.0.42] denied'; exit 0",
+            env_extra=env,
+        )
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertEqual((log_dir / "logs.txt").read_text(), "[Client 10.0.0.42] denied\n")
+        self.assertEqual(set(query_blocklist_rows(custom_db).keys()), {"10.0.0.42"})
+        self.assertEqual(len(list((state_dir / "blocklist_backups").glob("blocklist_*.db"))), 1)
+        # Repo root DB/backup/logs stay untouched.
+        self.assertEqual(query_blocklist_rows(self.db_path), {})
+        self.assertFalse(self.backup_dir.exists())
+        self.assertFalse((self.directory / "logs.txt").exists())
+
+    def test_bad_path_override_inserts_nothing(self):
+        for name, env in bad_path_overrides(self.directory):
+            with self.subTest(name=name):
+                result = self.run_scrape_with_fake_docker(
+                    self.RUNNING, "echo '[Client 10.0.0.42] denied'; exit 0", env_extra=env)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"{name} must be an absolute path", result.stderr)
+                self.assertEqual(query_blocklist_rows(self.db_path), {})
+                self.assertFalse((self.directory / "logs.txt").exists())
+
 
 class ConfigLoaderTest(unittest.TestCase):
     """Tests for lib/env.sh edge cases."""
@@ -1679,6 +1884,39 @@ class MainPipelineTest(unittest.TestCase):
         result, status = self.run_main(0, 1)
         self.assertEqual(result.returncode, 1)
         self.assertIn("ERROR: ngnix.sh failed", status)
+
+    def test_custom_paths_log_status_and_propagate_to_children(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            env = make_custom_paths(directory)
+            log_dir = directory / "var-log"
+            setup_sandbox(directory, REPO_ROOT / "bin" / "main.sh")
+            bin_dir = directory / "bin"
+            for name in ("logs_reader_access_list.sh", "ngnix.sh"):
+                (bin_dir / name).write_text(
+                    "#!/usr/bin/env bash\n"
+                    f"printf '%s:%s|%s|%s\\n' '{name}' \"$CONFIG_DIR\" \"$STATE_DIR\" \"$LOG_DIR\" >> \"$STATUS_LOG\"\n"
+                )
+            result = subprocess.run(
+                ["bash", str(bin_dir / "main.sh")],
+                capture_output=True, text=True, timeout=10,
+                env={**os.environ, **env},
+            )
+            self.assertEqual(result.returncode, 0, msg=result.stderr)
+            status = (log_dir / "pipeline_status.log").read_text()
+            expected_vars = "|".join(env.values())
+            self.assertIn(f"logs_reader_access_list.sh:{expected_vars}", status)
+            self.assertIn(f"ngnix.sh:{expected_vars}", status)
+            self.assertIn("Pipeline completed successfully", status)
+            self.assertFalse((directory / "pipeline_status.log").exists())
+
+    def test_bad_path_override_runs_no_step(self):
+        for name, env in bad_path_overrides(REPO_ROOT / "tests"):
+            with self.subTest(name=name), mock.patch.dict(os.environ, env):
+                result, status = self.run_main(0, 0)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"{name} must be an absolute path", result.stderr)
+                self.assertEqual(status, "")
 
 
 def run_bash(script, *modules, strict=True, input=None):
@@ -2351,6 +2589,27 @@ class BlocklistImportTest(unittest.TestCase):
         self.assertFalse(self.db_path.exists())
         self.assertEqual(list(self.directory.glob("blocklist.db.import.*")), [])
 
+    def test_import_creates_database_in_custom_state_dir(self):
+        env = make_custom_paths(self.directory)
+        state_dir = self.directory / "var-lib"
+        source = self.directory / "client_ips.txt"
+        source.write_text("198.51.100.7\n203.0.113.9\n")
+
+        result = self.run_import(env_extra=env)
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        custom_db = state_dir / "blocklist.db"
+        self.assertEqual(set(query_blocklist_rows(custom_db).keys()), {"198.51.100.7", "203.0.113.9"})
+        self.assertFalse(self.db_path.exists())
+
+    def test_bad_path_override_creates_no_database(self):
+        (self.directory / "client_ips.txt").write_text("198.51.100.7\n")
+        for name, env in bad_path_overrides(self.directory):
+            with self.subTest(name=name):
+                result = self.run_import(env_extra=env)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"{name} must be an absolute path", result.stderr)
+                self.assertEqual(list(self.directory.rglob("blocklist.db*")), [])
+
 
 class RevokeIpTest(unittest.TestCase):
     """Harness for bin/revoke_ip.sh (soft revocation of one Client IP)."""
@@ -2363,10 +2622,11 @@ class RevokeIpTest(unittest.TestCase):
         self.db_path = self.directory / "blocklist.db"
         self.backup_dir = self.directory / "blocklist_backups"
 
-    def run_revoke(self, *args):
+    def run_revoke(self, *args, env_extra=None):
         return subprocess.run(
             ["bash", str(self.directory / "bin" / "revoke_ip.sh"), *args],
             capture_output=True, text=True, timeout=10,
+            env={**os.environ, **(env_extra or {})},
         )
 
     def test_revoke_marks_ip_revoked_backs_up_db_and_reminds_ui_cleanup(self):
@@ -2464,6 +2724,33 @@ class RevokeIpTest(unittest.TestCase):
         backups = sorted(self.backup_dir.glob("blocklist_*.db"))
         self.assertEqual(len(backups), 30)
         self.assertFalse(oldest.exists())
+
+    def test_revoke_uses_custom_state_and_log_dirs(self):
+        env = make_custom_paths(self.directory)
+        state_dir = self.directory / "var-lib"
+        log_dir = self.directory / "var-log"
+        custom_db = state_dir / "blocklist.db"
+        seed_blocklist_db(custom_db, ["203.0.113.5"])
+        # Decoy DB in repo root must remain active.
+        seed_blocklist_db(self.db_path, ["203.0.113.5"])
+
+        result = self.run_revoke("203.0.113.5", env_extra=env)
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertNotEqual(query_blocklist_rows(custom_db)["203.0.113.5"]["revoked_at"], "")
+        self.assertEqual(len(list((state_dir / "blocklist_backups").glob("blocklist_*.db"))), 1)
+        self.assertIn("Revoked IP 203.0.113.5", (log_dir / "pipeline_status.log").read_text())
+        self.assertEqual(query_blocklist_rows(self.db_path)["203.0.113.5"]["revoked_at"], "")
+        self.assertFalse(self.backup_dir.exists())
+        self.assertFalse((self.directory / "pipeline_status.log").exists())
+
+    def test_bad_path_override_leaves_row_active(self):
+        seed_blocklist_db(self.db_path, ["203.0.113.5"])
+        for name, env in bad_path_overrides(self.directory):
+            with self.subTest(name=name):
+                result = self.run_revoke("203.0.113.5", env_extra=env)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"{name} must be an absolute path", result.stderr)
+                self.assertEqual(query_blocklist_rows(self.db_path)["203.0.113.5"]["revoked_at"], "")
 
 
 if __name__ == "__main__":

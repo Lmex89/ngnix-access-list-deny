@@ -11,13 +11,14 @@ source "$REPO_ROOT/lib/env.sh"
 source "$REPO_ROOT/lib/backup_naming.sh"
 source "$REPO_ROOT/lib/npm_client.sh"
 source "$REPO_ROOT/lib/payload_builder.sh"
-init_env "$REPO_ROOT" NPM_URL NPM_EMAIL NPM_PASSWORD ACCESS_LIST_ID
+resolve_paths "$REPO_ROOT" || exit 1
+init_env "$CONFIG_DIR" NPM_URL NPM_EMAIL NPM_PASSWORD ACCESS_LIST_ID
 
 # ---------------------------------------------------------------------------
 # Script-specific paths
 # ---------------------------------------------------------------------------
-BACKUP_DIR="$REPO_ROOT/access_list_backups"
-STATUS_LOG="$REPO_ROOT/pipeline_status.log"
+BACKUP_DIR="$STATE_DIR/access_list_backups"
+STATUS_LOG="$LOG_DIR/pipeline_status.log"
 
 # ---------------------------------------------------------------------------
 # Helpers

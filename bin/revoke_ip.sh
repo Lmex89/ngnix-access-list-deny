@@ -13,11 +13,12 @@ source "$REPO_ROOT/lib/ipv4_validator.sh"
 source "$REPO_ROOT/lib/blocklist_db.sh"
 
 # ---------------------------------------------------------------------------
-# Fixed paths at repository root
+# Configurable paths (default to repository root)
 # ---------------------------------------------------------------------------
-DB_FILE=$(blocklist_db_path "$REPO_ROOT")
-DB_BACKUP_DIR=$(blocklist_db_backup_dir "$REPO_ROOT")
-STATUS_LOG="$REPO_ROOT/pipeline_status.log"
+resolve_paths "$REPO_ROOT" || exit 1
+DB_FILE=$(blocklist_db_path "$STATE_DIR")
+DB_BACKUP_DIR=$(blocklist_db_backup_dir "$STATE_DIR")
+STATUS_LOG="$LOG_DIR/pipeline_status.log"
 
 print_usage() {
   echo "Usage: $(basename "$0") <ipv4>"

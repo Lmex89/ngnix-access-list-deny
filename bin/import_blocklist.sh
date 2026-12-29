@@ -7,14 +7,16 @@ trap 'echo "ERROR: $(basename "$0") failed at line $LINENO" >&2' ERR
 # ---------------------------------------------------------------------------
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+source "$REPO_ROOT/lib/env.sh"
 source "$REPO_ROOT/lib/ipv4_validator.sh"
 source "$REPO_ROOT/lib/blocklist.sh"
 source "$REPO_ROOT/lib/blocklist_db.sh"
 
 # ---------------------------------------------------------------------------
-# Fixed paths at repository root
+# Configurable state path (defaults to repository root)
 # ---------------------------------------------------------------------------
-DB_FILE=$(blocklist_db_path "$REPO_ROOT")
+resolve_paths "$REPO_ROOT" || exit 1
+DB_FILE=$(blocklist_db_path "$STATE_DIR")
 DEFAULT_SOURCE_FILE="$REPO_ROOT/client_ips.txt"
 
 print_usage() {
