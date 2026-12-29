@@ -33,7 +33,7 @@ Executables moved from the repo root to `bin/`. Documentation moved to `docs/`.
 These stay at the repo root — no changes needed:
 
 - `.env`
-- `client_ips.txt`
+- `blocklist.db` (replaces `client_ips.txt`, which is only the source of the one-time import)
 - `logs.txt`
 - `pipeline_status.log`
 - `pipeline_cron.log`
@@ -45,5 +45,5 @@ These stay at the repo root — no changes needed:
 ## Compatibility notes
 
 - `main.sh` still probes for both `nignix.sh` and `ngnix.sh` (in `bin/`), so the typo-naming compatibility is preserved.
-- All scripts resolve paths relative to their own location via `SCRIPT_DIR`, then use `SCRIPT_DIR/..` to reach the repo root for `lib/`, `.env`, `client_ips.txt`, etc.
+- All scripts resolve paths relative to their own location via `SCRIPT_DIR`, then use `SCRIPT_DIR/..` to reach the repo root for `lib/`, `.env`, `blocklist.db`, etc.
 - `scripts/lint.sh` discovers shell files via `find` — no changes needed.

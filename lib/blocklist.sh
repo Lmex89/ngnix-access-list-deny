@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
-# lib/blocklist.sh - Single owner of Blocklist reads, validation, and appends
-# Sourced by logs_reader_access_list.sh (Scrape) and ngnix.sh (Apply)
+# lib/blocklist.sh - Single owner of Blocklist text reads and validation
+# Sourced by ngnix.sh (Apply) and import_blocklist.sh (one-time import)
 #
-# Respects the append-only invariant (ADR-0001): existing lines (including
-# malformed lines) are never rewritten or deleted.
+# Read-only: the input (including malformed lines) is never rewritten (ADR-0001).
 # Dependencies: validate_ipv4 from lib/ipv4_validator.sh (callers source both).
 # Never calls exit.
 
@@ -67,69 +66,21 @@ read_blocklist() {
   return 0
 }
 
-# Append only new entries to a Blocklist file, ensuring each entry starts on
-# its own line even when the file lacks a trailing newline.
-# Usage: append_blocklist_ips <blocklist_file> [ip ...]
-# Callers must pass unique IPs.
-# Returns 0 on success, 1 on read/write failure.
-append_blocklist_ips() {
-  local blocklist_file="${1:-}"
-  if [[ -z "$blocklist_file" ]]; then
-    echo "Error: blocklist_file is required" >&2
-    return 1
+# Warn on stderr about each Malformed Line that read_blocklist set aside, and
+# print how many there were.
+# Usage: report_malformed_lines <malformed_file> <source_name> [log_function]
+# With <log_function> (e.g. log_status) the count and each line are logged too.
+report_malformed_lines() {
+  local malformed_file="$1" source_name="$2" log_fn="${3:-}"
+  local count=0 malformed escaped
+  if [[ -s "$malformed_file" ]]; then
+    count=$(wc -l <"$malformed_file") || return 1
+    [[ -z "$log_fn" ]] || "$log_fn" "WARNING: ${count} malformed line(s) rejected in $source_name"
+    while IFS= read -r malformed || [[ -n "$malformed" ]]; do
+      escaped="${malformed//$'\r'/\\r}"
+      echo "WARNING: Rejecting malformed line in $source_name: '$escaped'" >&2
+      [[ -z "$log_fn" ]] || "$log_fn" "WARNING: Rejected malformed line: '$escaped'"
+    done <"$malformed_file"
   fi
-  shift
-
-  if [[ ! -e "$blocklist_file" ]]; then
-    : >"$blocklist_file" || {
-      echo "Error: Failed to create blocklist file: $blocklist_file" >&2
-      return 1
-    }
-  fi
-
-  if [[ ! -f "$blocklist_file" || ! -r "$blocklist_file" ]]; then
-    _blocklist_read_error "$blocklist_file"
-    return 1
-  fi
-
-  local ip grep_exit newline_count
-  local new_ips=()
-  for ip in "$@"; do
-    grep_exit=0
-    grep -Fxq -- "$ip" "$blocklist_file" || grep_exit=$?
-    if [[ "$grep_exit" -eq 1 ]]; then
-      new_ips+=("$ip")
-    elif [[ "$grep_exit" -gt 1 ]]; then
-      _blocklist_read_error "$blocklist_file"
-      return 1
-    fi
-  done
-
-  if [[ ${#new_ips[@]} -eq 0 ]]; then
-    return 0
-  fi
-
-  local payload=""
-  if [[ -s "$blocklist_file" ]]; then
-    # Count newlines: $(...) drops a NUL last byte. pipefail keeps tail failures.
-    newline_count=$(
-      set -o pipefail
-      tail -c 1 "$blocklist_file" | wc -l
-    ) || {
-      _blocklist_read_error "$blocklist_file"
-      return 1
-    }
-    if [[ "$newline_count" -eq 0 ]]; then
-      payload=$'\n'
-    fi
-  fi
-
-  for ip in "${new_ips[@]}"; do
-    payload+="${ip}"$'\n'
-  done
-
-  printf '%s' "$payload" >>"$blocklist_file" || {
-    _blocklist_write_error "to blocklist file" "$blocklist_file"
-    return 1
-  }
+  printf '%s\n' "$count"
 }

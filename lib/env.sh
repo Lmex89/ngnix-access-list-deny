@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # lib/env.sh - .env loading and validation (no shell expansion)
-# Sourced by ngnix.sh, rollback_access_list.sh and logs_reader_access_list.sh.
+# Sourced by ngnix.sh, rollback_access_list.sh, logs_reader_access_list.sh and
+# revoke_ip.sh.
 # Does NOT pin PATH (that lives in lib/npm_client.sh).
 
 # Load KEY=VALUE lines from a file without any shell expansion.

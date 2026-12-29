@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # lib/backup_naming.sh — Single authority for backup naming, writing, and selection.
-# Sourced by ngnix.sh and rollback_access_list.sh.
+# Sourced by ngnix.sh and rollback_access_list.sh; logs_reader_access_list.sh and
+# revoke_ip.sh source it for publish_backup (used by lib/blocklist_db.sh).
 # Depends on lib/env.sh (log_status, used by _backup_error and
 # snapshot_and_write_access_list): the caller must source it too.
 # snapshot_and_write_access_list also calls put_access_list (lib/npm_client.sh).
@@ -122,16 +123,16 @@ backup_name_for_suffix() {
 # Publication
 # ---------------------------------------------------------------------------
 
-# Move a finished temp file to <dir>/<base_name>, adding _<seq> while the name
-# is taken, and print the final path. ln never overwrites and the file appears
-# with its content complete.
+# Move a finished temp file to <dir>/<base_name>, adding _<seq> (before the
+# extension) while the name is taken, and print the final path. ln never
+# overwrites and the file appears with its content complete.
 # shortcut: needs hard links; revisit if BACKUP_DIR moves to a filesystem without.
 publish_backup() {
   local tmp_file="$1" dir="$2" base_name="$3"
   local candidate="$dir/$base_name" seq=1
   until ln -T "$tmp_file" "$candidate" 2>/dev/null; do
     [[ -e "$candidate" ]] || return 1
-    candidate="$dir/${base_name%.json}_$seq.json"
+    candidate="$dir/${base_name%.*}_$seq.${base_name##*.}"
     seq=$((seq + 1))
   done
   rm -f "$tmp_file" || {
