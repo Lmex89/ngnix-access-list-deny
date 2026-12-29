@@ -20,5 +20,5 @@
 
 ## Project Hygiene
 - [ ] Document runtime assumptions: container name, log path, NPM URL, and cron usage.
-- [ ] Separate generated artifacts clearly (`logs.txt`, `pipeline_status.log`, `client_ips.txt`).
+- [ ] Separate generated artifacts clearly (`logs.txt`, `pipeline_status.log`, `blocklist.db`).
 - [ ] Clarify rollback procedure and backup retention policy.

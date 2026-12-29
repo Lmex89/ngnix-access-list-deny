@@ -133,7 +133,7 @@ tests/        # Test suite
 docs/         # Documentation
 ```
 
-Runtime state (`.env`, `client_ips.txt`, `logs.txt`, `pipeline_status.log`, `access_list_backups/`) lives in the repo root.
+Runtime state (`.env`, `blocklist.db`, `blocklist_backups/`, `logs.txt`, `pipeline_status.log`, `access_list_backups/`) lives in the repo root.
 
 ## Further Reading
 
