@@ -39,6 +39,7 @@ rules into a **live** Nginx Proxy Manager (NPM) access list. No build system; CI
 | Run one test | `python3 -m unittest tests.test_access_list.AccessListUpdateTest.test_dry_run_does_not_update_access_list` |
 | Test `scripts/lint.sh` itself | `python3 -m unittest tests/test_lint.py` |
 | All quality checks | `bash scripts/lint.sh` |
+| Isolated CLI verification harness | `.agents/skills/verify-npm-deny/scripts/npm_verify.py start|doctor|run|inspect|config|stop --run-dir <dir>` |
 
 `scripts/lint.sh` runs `bash -n`, `shellcheck --severity=warning`, `shfmt -d -i 2 -bn -ci`,
 then `tests/test_access_list.py`. It fails early if `shellcheck`/`shfmt` are missing.
@@ -147,7 +148,7 @@ Runtime artifacts (gitignored, can grow huge) and unrelated tracked files:
 - `access_list_backups/` — can hold thousands of files; use a narrow
   `access_list_${ACCESS_LIST_ID}_*.json` pattern or `find … | sort | tail -1`, never `ls`.
 - `logs.txt` — overwritten by each Docker-mode Scrape; do not edit by hand.
-- `.agents/`, `.claude/skills/`, `skills-lock.json` — third-party skill installs, tracked
+- `.agents/` (except `.agents/skills/verify-npm-deny/`), `.claude/skills/`, `skills-lock.json` — third-party skill installs, tracked
   but unrelated to the automation; leave out of pipeline changes.
 
 ## Codegraph
@@ -158,6 +159,7 @@ run `codegraph init` before exploring.
 
 ## See also
 
+- `.agents/skills/verify-npm-deny/SKILL.md` and `.agents/skills/verify-npm-deny/features/README.md` — isolated end-to-end CLI verification harness (`npm_verify.py`) and feature recipes for verifying changes to `bin/*.sh` or `lib/*.sh` without touching live NPM or `blocklist.db`; keep current with `/maintain-verification-skill`.
 - `docs/README.md` — env vars, cron setup, troubleshooting.
 - `docs/CODING_STANDARDS.md` — bash style and shared-module rules.
 - `GLOSSARY.md` and `docs/adr/0001-append-only-deny-state.md` — domain vocabulary and the

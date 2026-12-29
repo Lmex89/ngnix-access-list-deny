@@ -195,6 +195,25 @@ bash bin/logs_reader_access_list.sh ./path/to/my_logs.txt
 
 This prints extracted IPs to stdout and inserts any new ones into `blocklist.db` (creating a backup in `blocklist_backups/` if no copy is as new as the database).
 
+### Isolated end-to-end verification
+
+To exercise any `bin/*.sh` script end to end without touching the live Nginx Proxy Manager server or your repo `blocklist.db`, use the project-local verification harness documented in `.agents/skills/verify-npm-deny/SKILL.md` (with per-feature recipes in `.agents/skills/verify-npm-deny/features/README.md`):
+
+```bash
+HARNESS=".agents/skills/verify-npm-deny/scripts/npm_verify.py"
+RUN_DIR="/tmp/npm-deny-verify-$(date +%Y%m%d-%H%M%S)"
+
+"$HARNESS" start --run-dir "$RUN_DIR"                                          # isolated dirs + mock NPM API
+"$HARNESS" doctor --run-dir "$RUN_DIR"                                         # read-only health/ownership check
+"$HARNESS" run --run-dir "$RUN_DIR" --evidence apply/dry-run.json -- ngnix.sh --dry-run
+"$HARNESS" inspect --run-dir "$RUN_DIR" --output apply/dry-run-state.json      # mock state, DB, backups, logs
+"$HARNESS" stop --run-dir "$RUN_DIR"                                           # kills mock PID, keeps evidence/
+```
+
+Pass `--seed-ips <file>` to `start` to initialize `blocklist.db` via `bin/import_blocklist.sh`, or `--seed-list <json>` to set an initial mock Access List. Use `$HARNESS config --run-dir "$RUN_DIR" --put-status 500 --put-saves-on-error true` to simulate NPM failures, and `--env KEY=VALUE` on `run` for overrides (such as a stubbed `docker` on `PATH` for Docker-mode Scrape or `bin/main.sh`). Evidence files under `$RUN_DIR/evidence/` survive `stop`.
+
+In an agent session, invoke the `verify-npm-deny` skill to drive a feature recipe, or run `/maintain-verification-skill` after changing pipeline behavior to keep the feature map in sync.
+
 ### Rollback & recovery
 
 Restore from latest backup:
