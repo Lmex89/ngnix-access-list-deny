@@ -1223,6 +1223,31 @@ class RollbackTest(FailurePathsMixin, unittest.TestCase):
         ])
 
 
+def make_fixed_backup_date_bin(directory, fixed_ts="20261230_120000"):
+    """Put a fake `date` on a temp bin dir that pins UTC backup timestamps."""
+    real_date = shutil.which("date")
+    fake_bin = directory / "fake_date_bin"
+    fake_bin.mkdir(exist_ok=True)
+    fake_date = fake_bin / "date"
+    fake_date.write_text(
+        "#!/usr/bin/env bash\n"
+        'if [[ "$*" == "+%Y%m%d_%H%M%S" || "$*" == "-u +%Y%m%d_%H%M%S" ]]; then\n'
+        f'  printf "%s\\n" "{fixed_ts}"\n'
+        "  exit 0\n"
+        "fi\n"
+        f'exec "{real_date}" "$@"\n'
+    )
+    fake_date.chmod(0o755)
+    return f"{fake_bin}:{os.environ['PATH']}"
+
+
+def bump_mtime_past(path, reference):
+    """Ensure `path` has a strictly newer mtime than `reference`."""
+    ref_ns = reference.stat().st_mtime_ns
+    target_ns = max(path.stat().st_mtime_ns, ref_ns + 1_000_000_000)
+    os.utime(path, ns=(target_ns, target_ns))
+
+
 class ScrapeTest(unittest.TestCase):
     """Harness for logs_reader_access_list.sh with fixture log files, no Docker."""
 
@@ -1242,10 +1267,11 @@ class ScrapeTest(unittest.TestCase):
             "LINES_TO_READ=1000\n"
         )
 
-    def run_scrape(self, *args):
+    def run_scrape(self, *args, env_extra=None):
         return subprocess.run(
             ["bash", str(self.directory / "bin" / "logs_reader_access_list.sh"), *args],
             capture_output=True, text=True, timeout=10,
+            env={**os.environ, **(env_extra or {})},
         )
 
     def test_scrape_extracts_client_ips_from_fixture_log(self):
@@ -1297,6 +1323,56 @@ class ScrapeTest(unittest.TestCase):
 
         rows = query_blocklist_rows(self.db_path)
         self.assertEqual(set(rows.keys()), {"203.0.113.5", "198.51.100.2"})
+
+    def test_scrape_rejects_leading_zero_ipv4_without_octal_error(self):
+        fixture = self.directory / "fixture.log"
+        fixture.write_text(
+            "[Client 08.09.1.1] bad leading zero\n"
+            "[Client 008.1.1.1] bad triple digit leading zero\n"
+            "[Client 010.1.1.1] bad octal-looking\n"
+            "[Client 0.0.0.0] valid zero\n"
+            "[Client 10.0.0.1] valid ten\n"
+        )
+
+        result = self.run_scrape(str(fixture))
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        rows = query_blocklist_rows(self.db_path)
+        self.assertEqual(set(rows.keys()), {"0.0.0.0", "10.0.0.1"})
+        for bad_ip in ("08.09.1.1", "008.1.1.1", "010.1.1.1"):
+            self.assertIn(f"Skipping malformed IP: {bad_ip}", result.stderr)
+        self.assertNotIn("value too great for base", result.stderr)
+
+    def test_scrape_works_without_legacy_backup_or_ipv4_modules(self):
+        (self.directory / "lib" / "backup_naming.sh").unlink()
+        (self.directory / "lib" / "ipv4_validator.sh").unlink()
+        fixture = self.directory / "fixture.log"
+        fixture.write_text("[Client 203.0.113.5] denied\n")
+
+        result = self.run_scrape(str(fixture))
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertIn("203.0.113.5", query_blocklist_rows(self.db_path))
+        self.assertEqual(len(list(self.backup_dir.glob("blocklist_*.db"))), 1)
+
+    def test_scrape_same_second_backup_collision_appends_sequence_suffix(self):
+        env_extra = {"PATH": make_fixed_backup_date_bin(self.directory, "20261230_120000")}
+        first_log = self.directory / "first.log"
+        first_log.write_text("[Client 203.0.113.5] first hit\n")
+        second_log = self.directory / "second.log"
+        second_log.write_text("[Client 198.51.100.2] second hit\n")
+
+        first = self.run_scrape(str(first_log), env_extra=env_extra)
+        self.assertEqual(first.returncode, 0, msg=first.stderr)
+        first_backup = self.backup_dir / "blocklist_20261230_120000.db"
+        self.assertTrue(first_backup.exists())
+
+        # Guarantee the second run sees the DB as strictly newer than the first copy.
+        bump_mtime_past(self.db_path, first_backup)
+        second = self.run_scrape(str(second_log), env_extra=env_extra)
+        self.assertEqual(second.returncode, 0, msg=second.stderr)
+        second_backup = self.backup_dir / "blocklist_20261230_120000_1.db"
+        self.assertTrue(second_backup.exists())
+        self.assertEqual(set(query_blocklist_rows(first_backup).keys()), {"203.0.113.5"})
+        self.assertEqual(set(query_blocklist_rows(second_backup).keys()), {"203.0.113.5", "198.51.100.2"})
 
     # --- Ticket #11: Adapter seam, zero-match handling, conditional env ---
 
@@ -2390,7 +2466,7 @@ class IpExtractorTest(unittest.TestCase):
 
     def run_extractor(self, log_text, *, prefix="", suffix="", strict=True):
         return run_bash(
-            f"{prefix}extract_client_ip_lines{suffix}", "ipv4_validator.sh", "ip_extractor.sh",
+            f"{prefix}extract_client_ip_lines{suffix}", "blocklist_db.sh", "ip_extractor.sh",
             strict=strict, input=log_text,
         )
 
@@ -2705,6 +2781,48 @@ class RevokeIpTest(unittest.TestCase):
         self.assertIn("Invalid IPv4", result.stderr)
         self.assertNotIn("Reminder", result.stdout)
         self.assertFalse(self.backup_dir.exists())
+
+    def test_revoke_rejects_leading_zero_and_malformed_ipv4_without_octal_error(self):
+        seed_blocklist_db(self.db_path, ["198.51.100.2"])
+        for bad_ip in ("08.09.1.1", "008.1.1.1", "010.1.1.1", "198.51.100.2\r", " 198.51.100.2 ", "not-an-ip"):
+            with self.subTest(bad_ip=bad_ip):
+                result = self.run_revoke(bad_ip)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Invalid IPv4", result.stderr)
+                self.assertNotIn("value too great for base", result.stderr)
+                self.assertNotIn("Reminder", result.stdout)
+                self.assertFalse(self.backup_dir.exists())
+
+    def test_revoke_works_without_legacy_backup_or_ipv4_modules(self):
+        (self.directory / "lib" / "backup_naming.sh").unlink()
+        (self.directory / "lib" / "ipv4_validator.sh").unlink()
+        seed_blocklist_db(self.db_path, ["203.0.113.5"])
+
+        result = self.run_revoke("203.0.113.5")
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertNotEqual(query_blocklist_rows(self.db_path)["203.0.113.5"]["revoked_at"], "")
+        self.assertEqual(len(list(self.backup_dir.glob("blocklist_*.db"))), 1)
+
+    def test_revoke_same_second_backup_collision_appends_sequence_suffix(self):
+        env_extra = {"PATH": make_fixed_backup_date_bin(self.directory, "20261230_120000")}
+        seed_blocklist_db(self.db_path, ["203.0.113.5", "198.51.100.2"])
+
+        first = self.run_revoke("203.0.113.5", env_extra=env_extra)
+        self.assertEqual(first.returncode, 0, msg=first.stderr)
+        first_backup = self.backup_dir / "blocklist_20261230_120000.db"
+        self.assertTrue(first_backup.exists())
+
+        bump_mtime_past(self.db_path, first_backup)
+        second = self.run_revoke("198.51.100.2", env_extra=env_extra)
+        self.assertEqual(second.returncode, 0, msg=second.stderr)
+        second_backup = self.backup_dir / "blocklist_20261230_120000_1.db"
+        self.assertTrue(second_backup.exists())
+        first_rows = query_blocklist_rows(first_backup)
+        self.assertNotEqual(first_rows["203.0.113.5"]["revoked_at"], "")
+        self.assertEqual(first_rows["198.51.100.2"]["revoked_at"], "")
+        second_rows = query_blocklist_rows(second_backup)
+        self.assertNotEqual(second_rows["203.0.113.5"]["revoked_at"], "")
+        self.assertNotEqual(second_rows["198.51.100.2"]["revoked_at"], "")
 
     def test_revoke_fails_when_database_missing_without_creating_it(self):
         result = self.run_revoke("203.0.113.5")
