@@ -5,7 +5,7 @@
 # Reads candidate log lines from stdin and prints unique, validated Client IPs
 # with their first log line to stdout (one per line). Zero matches is success
 # (empty output, return 0).
-# Dependencies: validate_ipv4 from lib/ipv4_validator.sh (callers source both).
+# Dependencies: validate_ipv4 from lib/blocklist_db.sh (callers source both).
 # Never calls exit.
 
 _extract_error() {

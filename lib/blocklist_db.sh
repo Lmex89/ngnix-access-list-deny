@@ -5,10 +5,30 @@
 # Table: blocklist (ip PRIMARY KEY, created_at, first_log_line, revoked_at)
 # All timestamps are UTC ISO-8601 (empty for imported entries / while active).
 # All SQL is fed over stdin with a busy timeout (.timeout 5000) and .bail on.
-# Dependencies: validate_ipv4 from lib/ipv4_validator.sh (callers source both).
-# The backup functions also need publish_backup from lib/backup_naming.sh and
-# log_status from lib/env.sh (their callers source those too).
+# Dependencies: self-contained for IPv4 validation and SQLite backup
+# publication; backup cleanup warnings also call log_status from lib/env.sh
+# when defined and STATUS_LOG is set.
 # Never calls exit.
+
+# Validate that a string is a well-formed IPv4 address (basic octet range check).
+# Returns 0 if valid, 1 if malformed.
+validate_ipv4() {
+  local ip="$1"
+  if [[ ! "$ip" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then
+    return 1
+  fi
+  local IFS='.'
+  local octet
+  # shellcheck disable=SC2206
+  local octets=($ip)
+  for octet in "${octets[@]}"; do
+    # A leading zero is rejected first: bash arithmetic would read it as octal.
+    if [[ "$octet" == 0?* ]] || ((octet > 255)); then
+      return 1
+    fi
+  done
+  return 0
+}
 
 # Locations under the given state directory (repo root by default).
 blocklist_db_path() {
@@ -251,6 +271,28 @@ SQL
   esac
 }
 
+# Move a finished temp file to <dir>/<base_name>, adding _<seq> (before the
+# extension) while the name is taken, and print the final path. ln never
+# overwrites and the file appears with its content complete.
+# shortcut: needs hard links; revisit if backup_dir moves to a filesystem without.
+_blocklist_db_publish_backup() {
+  local tmp_file="$1" dir="$2" base_name="$3"
+  local candidate="$dir/$base_name" seq=1
+  until ln -T "$tmp_file" "$candidate" 2>/dev/null; do
+    [[ -e "$candidate" ]] || return 1
+    candidate="$dir/${base_name%.*}_$seq.${base_name##*.}"
+    seq=$((seq + 1))
+  done
+  rm -f "$tmp_file" || {
+    local warning="WARNING: Failed to remove temporary backup file $tmp_file"
+    echo "$warning" >&2
+    if declare -F log_status >/dev/null && [[ -n "${STATUS_LOG:-}" ]]; then
+      log_status "$warning"
+    fi
+  }
+  printf '%s\n' "$candidate"
+}
+
 # Create a consistent online backup of <db_file> inside <backup_dir>, keeping
 # only the most recent 30 copies.
 # Prints the created backup path to stdout.
@@ -287,7 +329,7 @@ blocklist_db_backup() {
   fi
 
   local candidate
-  candidate=$(publish_backup "$tmp_backup" "$backup_dir" "blocklist_${ts}.db") || {
+  candidate=$(_blocklist_db_publish_backup "$tmp_backup" "$backup_dir" "blocklist_${ts}.db") || {
     rm -f "$tmp_backup"
     echo "Error: Failed to publish backup in $backup_dir" >&2
     return 1
