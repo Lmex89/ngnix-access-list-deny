@@ -74,9 +74,9 @@ lines look like `[Client 203.0.113.9] denied`.
   zero inserts). Zero matches
   is success (`grep` exit 1); only `grep` exit >1 is a failure. `FILTER_PATTERN` is embedded
   in single quotes inside `bash -c`, so it cannot contain a single quote.
-- Apply: auth `POST /tokens` → `GET access-lists/{id}?expand=clients,items` → read active
-  rows from `blocklist.db` via `blocklist_db_list_active`, validate through `read_blocklist`
-  (from `lib/blocklist.sh`) → build payload → compare with live → stop if equal
+- Apply: auth `POST /tokens` → `GET access-lists/{id}?expand=clients,items` → read and
+  validate active rows from `blocklist.db` via `blocklist_db_read_active` (from
+  `lib/blocklist_db.sh`) → build payload → compare with live → stop if equal
   and no pending marker → JSON backup → `PUT`. The marker `.apply_pending_<id>` exists from
   just before the `PUT` until it succeeds, forcing a re-send (NPM saves rules before reloading
   nginx). Normal runs no longer print the full JSON (Dry Run still does). Payload rebuilds
@@ -104,14 +104,13 @@ lines look like `[Client 203.0.113.9] denied`.
   `backup_naming.sh` (single backup naming, writing, selection, and shared
   `snapshot_and_write_access_list` step; explicit `backup_dir`/`access_list_id` inputs;
   depends on `env.sh`, and `snapshot_and_write_access_list` calls `put_access_list` from
-  `npm_client.sh`; `publish_backup` also publishes the database copies), `blocklist.sh`
-  (text Blocklist reads, validation, and Malformed Line reporting, used by Apply and import;
-  depends on `validate_ipv4` from `lib/ipv4_validator.sh`), `blocklist_db.sh` (single owner of
-  SQLite Blocklist paths, queries, escaping, busy timeout, revocation, and 30-copy online
-  backups; depends on `validate_ipv4` from `lib/ipv4_validator.sh`, and its backup functions
-  on `backup_naming.sh` and `env.sh`), `ip_extractor.sh`
-  (`extract_client_ip_lines`, used by Scrape; depends on
-  `validate_ipv4` from `lib/ipv4_validator.sh`), `payload_builder.sh`, `ipv4_validator.sh`.
+  `npm_client.sh`), `blocklist_db.sh` (single owner of SQLite Blocklist paths, queries,
+  escaping, busy timeout, IPv4 validation, validated active reads with Malformed Line
+  reporting via `blocklist_db_read_active`, atomic one-time import via
+  `blocklist_db_import_file`, revocation, and self-contained 30-copy online backups;
+  backup cleanup warnings call `log_status` from `lib/env.sh` when defined and
+  `STATUS_LOG` is set), `ip_extractor.sh` (`extract_client_ip_lines`, used by Scrape;
+  depends on `validate_ipv4` from `lib/blocklist_db.sh`), `payload_builder.sh`.
 - `api_request` resets `HTTP_CODE`/`BODY` each call and logs curl failures; callers must
   propagate failures (`|| return 1` / `|| exit 1`), never rely on `set -e` inside `$(…)`.
 - Scripts resolve `SCRIPT_DIR`/`REPO_ROOT` themselves, so cwd does not matter. Each loads
@@ -136,8 +135,8 @@ lines look like `[Client 203.0.113.9] denied`.
   `exit`.
 - `lib/npm_client.sh` pins `PATH` for Apply/Rollback; the reader does not.
 - Tests live in `tests/test_access_list.py` (Apply, Rollback, Scrape, config loader, main
-  pipeline, backup naming, shared failure paths, IP extraction, Blocklist reads, the IPv4
-  validator) and `tests/test_lint.py`.
+  pipeline, backup naming, shared failure paths, IP extraction, one-time import, and
+  revocation) and `tests/test_lint.py`.
 
 ## Do not read or glob these
 
