@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# lib/backup_naming.sh — Single authority for backup naming, writing, and selection.
+# lib/backup_naming.sh — Single authority for Access List backup naming, writing, and selection.
 # Sourced by ngnix.sh and rollback_access_list.sh.
 # Depends on lib/env.sh (log_status, used by _backup_error and
 # snapshot_and_write_access_list): the caller must source it too.

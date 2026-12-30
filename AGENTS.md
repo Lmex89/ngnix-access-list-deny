@@ -101,15 +101,15 @@ lines look like `[Client 203.0.113.9] denied`.
 - Shared modules in `lib/`: `env.sh` (strict `.env` loader/validation, `resolve_paths`, `log_status`; no
   PATH pinning), `npm_client.sh` (PATH pin for cron, curl timeouts `NPM_CONNECT_TIMEOUT`/
   `NPM_MAX_TIME` default 10s/30s, HTTP-only auth/GET/PUT; depends on `env.sh`),
-  `backup_naming.sh` (single backup naming, writing, selection, and shared
+  `backup_naming.sh` (single owner of Access List backup naming, writing, selection, and the shared
   `snapshot_and_write_access_list` step; explicit `backup_dir`/`access_list_id` inputs;
   depends on `env.sh`, and `snapshot_and_write_access_list` calls `put_access_list` from
   `npm_client.sh`), `blocklist_db.sh` (single owner of SQLite Blocklist paths, queries,
   escaping, busy timeout, IPv4 validation, validated active reads with Malformed Line
   reporting via `blocklist_db_read_active`, atomic one-time import via
   `blocklist_db_import_file`, revocation, and self-contained 30-copy online backups;
-  backup cleanup warnings call `log_status` from `lib/env.sh` when defined and
-  `STATUS_LOG` is set), `ip_extractor.sh` (`extract_client_ip_lines`, used by Scrape;
+  publishes its own `blocklist.db` copies; backup cleanup warnings call `log_status` from
+  `lib/env.sh` when defined), `ip_extractor.sh` (`extract_client_ip_lines`, used by Scrape;
   depends on `validate_ipv4` from `lib/blocklist_db.sh`), `payload_builder.sh`.
 - `api_request` resets `HTTP_CODE`/`BODY` each call and logs curl failures; callers must
   propagate failures (`|| return 1` / `|| exit 1`), never rely on `set -e` inside `$(…)`.

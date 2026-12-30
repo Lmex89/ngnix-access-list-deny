@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# lib/blocklist_db.sh - Single owner of SQLite Blocklist access
+# lib/blocklist_db.sh - Single owner of the Blocklist: IPv4 validation, Malformed
+# Line reporting, atomic one-time import, inserts, validated active reads,
+# revocation, and 30-copy online SQLite backups with their publication.
 # Sourced by import_blocklist.sh, revoke_ip.sh, logs_reader_access_list.sh, and ngnix.sh.
 #
 # Table: blocklist (ip PRIMARY KEY, created_at, first_log_line, revoked_at)
@@ -7,7 +9,7 @@
 # All SQL is fed over stdin with a busy timeout (.timeout 5000) and .bail on.
 # Dependencies: self-contained for IPv4 validation and SQLite backup
 # publication; backup cleanup warnings also call log_status from lib/env.sh
-# when defined and STATUS_LOG is set.
+# when it is defined.
 # Never calls exit.
 
 # Validate that a string is a well-formed IPv4 address (basic octet range check).
@@ -79,6 +81,23 @@ blocklist_db_require_exists() {
   return 0
 }
 
+# INSERT one row unless the IP already exists. Arguments must already be safe to
+# embed in SQL single-quoted literals.
+# Usage: _blocklist_db_insert_sql <ip> <created_at> <first_log_line>
+_blocklist_db_insert_sql() {
+  printf "INSERT OR IGNORE INTO blocklist (ip, created_at, first_log_line, revoked_at) VALUES ('%s', '%s', '%s', '');\n" \
+    "$1" "$2" "$3"
+}
+
+# Warn about one Malformed Line (CR shown as \r) on stderr, and through
+# <log_function> when given.
+# Usage: _blocklist_db_warn_malformed <source_name> <line> [log_function]
+_blocklist_db_warn_malformed() {
+  local source_name="$1" escaped="${2//$'\r'/\\r}" log_fn="${3:-}"
+  echo "WARNING: Rejecting malformed line in $source_name: '$escaped'" >&2
+  [[ -z "$log_fn" ]] || "$log_fn" "WARNING: Rejected malformed line: '$escaped'"
+}
+
 # Remove any temporary staging files and SQLite sidecars registered by an
 # active blocklist_db_import_file call. Safe to call repeatedly or when idle.
 blocklist_db_import_cleanup() {
@@ -138,8 +157,8 @@ blocklist_db_import_file() {
   }
   _BLOCKLIST_DB_IMPORT_TEMP_FILES+=("$tmp_sql")
 
-  local valid_count=0 unique_valid_count=0 malformed_count=0
-  local line escaped
+  local valid_count=0 unique_valid_count=0 malformed_count=0 read_ok=true
+  local line
   local -A seen_ips=()
   {
     printf 'BEGIN IMMEDIATE;\n'
@@ -157,15 +176,13 @@ blocklist_db_import_file() {
           seen_ips["$line"]=1
           unique_valid_count=$((unique_valid_count + 1))
           # validate_ipv4 guarantees digits and dots only (no quotes to escape).
-          printf "INSERT OR IGNORE INTO blocklist (ip, created_at, first_log_line, revoked_at) VALUES ('%s', '', '', '');\n" \
-            "$line"
+          _blocklist_db_insert_sql "$line" "" ""
         fi
       else
         malformed_count=$((malformed_count + 1))
-        escaped="${line//$'\r'/\\r}"
-        echo "WARNING: Rejecting malformed line in $source_file: '$escaped'" >&2
+        _blocklist_db_warn_malformed "$source_file" "$line"
       fi
-    done <"$source_file"
+    done <"$source_file" || read_ok=false
     printf 'COMMIT;\n'
     printf 'SELECT COUNT(*) FROM blocklist;\n'
   } >"$tmp_sql" || {
@@ -173,6 +190,13 @@ blocklist_db_import_file() {
     echo "Error: Failed to prepare import SQL" >&2
     return 1
   }
+
+  # An unreadable source must not publish an empty Blocklist.
+  if ! $read_ok; then
+    blocklist_db_import_cleanup
+    echo "Error: Failed to read blocklist file: $source_file" >&2
+    return 1
+  fi
 
   local imported_count rc=0
   imported_count=$(_blocklist_db_exec "$tmp_db" <"$tmp_sql") || rc=$?
@@ -219,7 +243,7 @@ blocklist_db_insert_entries() {
     return 1
   }
 
-  local escaped_ts entry ip log_line escaped_ip escaped_line
+  local escaped_ts entry ip log_line escaped_ip escaped_line read_ok=true
   escaped_ts=$(_blocklist_db_sql_escape "$created_at")
 
   {
@@ -227,11 +251,7 @@ blocklist_db_insert_entries() {
     while IFS= read -r entry || [[ -n "$entry" ]]; do
       [[ -z "$entry" ]] && continue
       ip="${entry%%$'\t'*}"
-      if [[ "$entry" == *$'\t'* ]]; then
-        log_line="${entry#*$'\t'}"
-      else
-        log_line=""
-      fi
+      log_line="${entry#*$'\t'}"
       if ! validate_ipv4 "$ip"; then
         echo "Error: Refusing to insert invalid IPv4 address: $ip" >&2
         rm -f "$sql_file"
@@ -239,9 +259,8 @@ blocklist_db_insert_entries() {
       fi
       escaped_ip=$(_blocklist_db_sql_escape "$ip")
       escaped_line=$(_blocklist_db_sql_escape "$log_line")
-      printf "INSERT OR IGNORE INTO blocklist (ip, created_at, first_log_line, revoked_at) VALUES ('%s', '%s', '%s', '');\n" \
-        "$escaped_ip" "$escaped_ts" "$escaped_line"
-    done <"$entries_file"
+      _blocklist_db_insert_sql "$escaped_ip" "$escaped_ts" "$escaped_line"
+    done <"$entries_file" || read_ok=false
     printf 'COMMIT;\n'
     printf 'SELECT total_changes();\n'
   } >"$sql_file" || {
@@ -249,6 +268,12 @@ blocklist_db_insert_entries() {
     echo "Error: Failed to prepare insert SQL" >&2
     return 1
   }
+
+  if ! $read_ok; then
+    rm -f "$sql_file"
+    echo "Error: Failed to read entries file: $entries_file" >&2
+    return 1
+  fi
 
   local count rc=0
   count=$(_blocklist_db_exec "$db_file" <"$sql_file") || rc=$?
@@ -300,7 +325,11 @@ blocklist_db_read_active() {
 
   local fd query_pid line write_ok=true query_rc=0
   local -a malformed_lines=()
-  exec {fd}< <(blocklist_db_list_active "$db_file") || {
+  # The caller handles query failure; the inherited ERR trap would misreport it.
+  exec {fd}< <(
+    trap - ERR
+    blocklist_db_list_active "$db_file"
+  ) || {
     echo "Error: Failed to read active IPs from $db_file" >&2
     [[ -z "$log_fn" ]] || "$log_fn" "ERROR: Failed to read active IPs from $db_file"
     return 1
@@ -336,11 +365,9 @@ blocklist_db_read_active() {
   local count=${#malformed_lines[@]}
   if ((count > 0)); then
     [[ -z "$log_fn" ]] || "$log_fn" "WARNING: ${count} malformed line(s) rejected in $db_file"
-    local malformed escaped
+    local malformed
     for malformed in "${malformed_lines[@]}"; do
-      escaped="${malformed//$'\r'/\\r}"
-      echo "WARNING: Rejecting malformed line in $db_file: '$escaped'" >&2
-      [[ -z "$log_fn" ]] || "$log_fn" "WARNING: Rejected malformed line: '$escaped'"
+      _blocklist_db_warn_malformed "$db_file" "$malformed" "$log_fn"
     done
   fi
 
@@ -428,7 +455,7 @@ _blocklist_db_publish_backup() {
   rm -f "$tmp_file" || {
     local warning="WARNING: Failed to remove temporary backup file $tmp_file"
     echo "$warning" >&2
-    if declare -F log_status >/dev/null && [[ -n "${STATUS_LOG:-}" ]]; then
+    if declare -F log_status >/dev/null; then
       log_status "$warning"
     fi
   }

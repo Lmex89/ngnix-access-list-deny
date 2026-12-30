@@ -752,6 +752,31 @@ class AccessListUpdateTest(FailurePathsMixin, unittest.TestCase):
         self.assertEqual(self.updates, [])
         self.assertIn("Failed to read active IPs", result.stderr)
         self.assertIn("Failed to read active IPs", self.status_log_text())
+        self.assertNotIn("failed at line", result.stderr)
+
+    def assert_blocklist_read_failure(self, hook_body, message):
+        hook = self.directory / "hook.sh"
+        hook.write_text(hook_body)
+        result = self.run_script(env_extra={"BASH_ENV": str(hook)})
+        self.assert_fails_loudly(result)
+        self.assertIn(message, result.stderr)
+        self.assertIn(message, self.status_log_text())
+
+    def test_apply_unwritable_valid_ips_file_fails_without_put(self):
+        # A directory where the output file goes blocks the write, even for root.
+        self.assert_blocklist_read_failure(
+            'mktemp() {\n'
+            '  [[ "${1:-}" == -d ]] || { command mktemp "$@"; return; }\n'
+            '  local dir\n'
+            '  dir=$(command mktemp -d) && command mkdir "$dir/valid_ips_file" && echo "$dir"\n'
+            '}\n',
+            "Failed to write valid IPs file",
+        )
+
+    def test_apply_query_failing_after_partial_output_fails_without_put(self):
+        self.assert_blocklist_read_failure(
+            "sqlite3() { echo 198.51.100.1; return 1; }\n", "Failed to read active IPs"
+        )
 
     def test_apply_and_dry_run_work_without_legacy_blocklist_modules(self):
         for legacy in ("blocklist.sh", "ipv4_validator.sh"):
@@ -1492,6 +1517,23 @@ class ScrapeTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, msg=result.stderr)
         self.assertEqual(query_blocklist_rows(self.db_path), {})
 
+    def test_vanished_entries_file_fails_instead_of_inserting_nothing(self):
+        fixture = self.directory / "fixture.log"
+        fixture.write_text("[Client 203.0.113.5] denied\n")
+        dir_record = self.directory / "tmp_dir_path"
+        hook = self.directory / "hook.sh"
+        # Delete entries.tsv when the insert asks for its SQL file.
+        hook.write_text(
+            "mktemp() {\n"
+            f"  if [[ $# -eq 0 ]]; then rm -f \"$(cat '{dir_record}')/entries.tsv\"; command mktemp\n"
+            f"  else command mktemp \"$@\" | tee '{dir_record}'; fi\n"
+            "}\n"
+        )
+        result = self.run_scrape(str(fixture), env_extra={"BASH_ENV": str(hook)})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Failed to read entries file", result.stderr)
+        self.assertEqual(query_blocklist_rows(self.db_path), {})
+
     def test_file_mode_without_docker_vars(self):
         # .env without Docker vars, file argument → works.
         # File mode must not demand DOCKER_CONTAINER_NAME or DOCKER_CONTAINER_LOG.
@@ -2108,13 +2150,22 @@ class MainPipelineTest(unittest.TestCase):
                 "items": [],
                 "clients": [{"directive": "allow", "address": "all"}],
             }
-            setup_sandbox(directory, REPO_ROOT / "bin" / "main.sh", SCRIPT)
+            setup_sandbox(directory, REPO_ROOT / "bin" / "main.sh", SCRIPT, SCRAPE_SCRIPT)
             for legacy in ("blocklist.sh", "ipv4_validator.sh"):
                 self.assertFalse((directory / "lib" / legacy).exists())
-            (directory / "bin" / "logs_reader_access_list.sh").write_text(
-                "#!/usr/bin/env bash\nexit 0\n"
-            )
             start_mock_npm(self)
+            with (directory / ".env").open("a") as env_file:
+                env_file.write("DOCKER_CONTAINER_NAME=fake\nDOCKER_CONTAINER_LOG=/var/log/fake.log\n"
+                               "FILTER_PATTERN=denied\nLINES_TO_READ=1000\n")
+            # A function, not a PATH entry: main.sh pins PATH ahead of any fake binary.
+            hook = directory / "fake_docker.sh"
+            hook.write_text(
+                "docker() {\n"
+                '  if [[ "$1" == container ]]; then echo true; return; fi\n'
+                "  echo '[Client 203.0.113.5] denied'\n"
+                "  echo '[Client 198.51.100.99] denied'\n"
+                "}\n"
+            )
             entries = [
                 ("198.51.100.1", "2026-12-01T00:00:00Z", "active", ""),
                 ("198.51.100.99", "2026-12-01T00:00:00Z", "revoked", "2026-12-02T00:00:00Z"),
@@ -2126,17 +2177,19 @@ class MainPipelineTest(unittest.TestCase):
             result = subprocess.run(
                 ["bash", str(directory / "bin" / "main.sh")],
                 capture_output=True, text=True, timeout=10,
+                env={**os.environ, "BASH_ENV": str(hook)},
             )
             self.assertEqual(result.returncode, 0, msg=result.stderr)
             self.assertEqual(len(self.updates), 1)
             denies = {r["address"] for r in self.updates[0]["clients"] if r["directive"] == "deny"}
-            self.assertEqual(denies, {"198.51.100.1"})
+            # The new IP is scraped and applied; the revoked one seen again stays revoked.
+            self.assertEqual(denies, {"198.51.100.1", "203.0.113.5"})
             status = (directory / "pipeline_status.log").read_text()
             self.assertIn("2 malformed line(s) rejected", status)
             self.assertIn("Pipeline completed successfully", status)
             self.assertEqual(
                 set(query_blocklist_rows(directory / "blocklist.db").keys()),
-                {row[0] for row in entries},
+                {row[0] for row in entries} | {"203.0.113.5"},
             )
 
 
@@ -2700,6 +2753,26 @@ class BlocklistImportTest(unittest.TestCase):
             self.assertIn("not found or unreadable", result.stderr)
             self.assertEqual(list(self.directory.glob("blocklist.db*")), [])
 
+    def test_import_fails_when_source_vanishes_after_the_checks(self):
+        source = self.directory / "client_ips.txt"
+        source.write_text("198.51.100.2\n")
+        fake_bin = self.directory / "fake-bin"
+        fake_bin.mkdir()
+        shim = fake_bin / "mktemp"
+        shim.write_text(
+            "#!/usr/bin/env bash\n"
+            f"[[ \"$*\" == *.import.* ]] && rm -f '{source}'\n"
+            f"exec {shutil.which('mktemp')} \"$@\"\n"
+        )
+        shim.chmod(0o755)
+
+        result = self.run_import(env_extra={"PATH": f"{fake_bin}:{os.environ['PATH']}"})
+        self.assertNotEqual(result.returncode, 0, msg=result.stdout)
+        self.assertFalse(source.exists())
+        self.assertIn("Failed to read blocklist file", result.stderr)
+        self.assertFalse(self.db_path.exists())
+        self.assertEqual(list(self.directory.glob("blocklist.db.import.*")), [])
+
     def test_import_refuses_when_database_already_exists(self):
         source = self.directory / "client_ips.txt"
         source.write_text("198.51.100.2\n")
@@ -2735,25 +2808,35 @@ class BlocklistImportTest(unittest.TestCase):
 
 
     def test_sigterm_during_import_leaves_no_partial_database(self):
+        self.assert_signal_leaves_no_database(lambda p: p.send_signal(signal.SIGTERM), 143)
+
+    def test_sigint_during_import_leaves_no_partial_database(self):
+        # Ctrl-C signals the whole process group.
+        self.assert_signal_leaves_no_database(lambda p: os.killpg(p.pid, signal.SIGINT), 130)
+
+    def assert_signal_leaves_no_database(self, send, exit_code):
         (self.directory / "client_ips.txt").write_text("198.51.100.2\n")
         ready = self.directory / "ready"
         hook = self.directory / "slow_sqlite.sh"
         # Signals readiness from inside the import, then finishes normally, so
-        # only the SIGTERM can stop the database from being published.
+        # only the signal can stop the database from being published.
         hook.write_text(f"sqlite3() {{ : >'{ready}'; sleep 1; command sqlite3 \"$@\"; }}\n")
         process = subprocess.Popen(
             ["bash", str(self.directory / "bin" / "import_blocklist.sh")],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             env={**os.environ, "BASH_ENV": str(hook)},
+            start_new_session=True,
+            # bash cannot trap a signal that was already ignored when it started.
+            preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL),
         )
         self.addCleanup(process.kill)
         deadline = time.monotonic() + 10
         while not ready.exists() and time.monotonic() < deadline:
             time.sleep(0.01)
         self.assertTrue(ready.exists())
-        process.send_signal(signal.SIGTERM)
+        send(process)
         process.communicate(timeout=10)
-        self.assertEqual(process.returncode, 143)
+        self.assertEqual(process.returncode, exit_code)
         self.assertFalse(self.db_path.exists())
         self.assertEqual(list(self.directory.glob("blocklist.db.import.*")), [])
 
