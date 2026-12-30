@@ -626,6 +626,56 @@ class AccessListUpdateTest(FailurePathsMixin, unittest.TestCase):
         self.assertIn("999.999.999.999", result.stderr)
         self.assertIn("2 malformed line(s) rejected", self.status_log_text())
 
+    def test_apply_rejects_leading_zero_and_boundary_octets_without_bash_errors(self):
+        entries = [
+            "0.0.0.0", "10.0.0.1", "255.255.255.255",
+            "08.09.1.1", "008.1.1.1", "010.1.1.1", "256.0.0.1",
+            "203.0.113.7",
+        ]
+        result, denies = self.run_apply_with_blocklist(entries)
+        self.assertEqual(denies, {"0.0.0.0", "10.0.0.1", "255.255.255.255"})
+        self.assertNotIn("value too great for base", result.stderr.lower())
+        for bad in ("08.09.1.1", "008.1.1.1", "010.1.1.1", "256.0.0.1"):
+            self.assertIn(f"'{bad}'", result.stderr)
+        self.assertIn("4 malformed line(s) rejected", self.status_log_text())
+        self.assertEqual(set(query_blocklist_rows(self.directory / "blocklist.db").keys()), set(entries))
+
+    def test_apply_rejects_raw_non_ascii_bytes_and_preserves_valid_ips(self):
+        db_path = self.directory / "blocklist.db"
+        seed_blocklist_db(db_path, ["198.51.100.1", "203.0.113.7"])
+        conn = sqlite3.connect(str(db_path))
+        try:
+            conn.execute(
+                "INSERT INTO blocklist (ip, created_at, first_log_line, revoked_at) "
+                "VALUES (CAST(X'FF0D' AS TEXT), '', '', '')"
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        result = subprocess.run(
+            ["bash", str(self.directory / "bin" / "ngnix.sh")],
+            capture_output=True, timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, msg=result.stderr.decode("utf-8", errors="replace"))
+        self.assertEqual(len(self.updates), 1)
+        denies = {r["address"] for r in self.updates[0]["clients"] if r["directive"] == "deny"}
+        self.assertEqual(denies, {"198.51.100.1", "203.0.113.7"})
+        self.assertIn(b"'\xff\\r'", result.stderr)
+        status_bytes = (self.directory / "pipeline_status.log").read_bytes()
+        self.assertIn(b"1 malformed line(s) rejected", status_bytes)
+        self.assertIn(b"WARNING: Rejected malformed line: '\xff\\r'", status_bytes)
+        # Append-only: raw non-ASCII row stays intact in SQLite.
+        conn = sqlite3.connect(str(db_path))
+        try:
+            hex_rows = {
+                row[0] for row in conn.execute("SELECT hex(CAST(ip AS BLOB)) FROM blocklist").fetchall()
+            }
+        finally:
+            conn.close()
+        self.assertIn("FF0D", hex_rows)
+        self.assertEqual(len(hex_rows), 3)
+
     def test_apply_mixed_valid_and_invalid_only_applies_valid(self):
         # Mixed fixture: only well-formed IPs become deny rules; the rest are reported.
         result, denies = self.run_apply_with_blocklist(
@@ -676,6 +726,22 @@ class AccessListUpdateTest(FailurePathsMixin, unittest.TestCase):
         self.assertIn("not found", result.stderr.lower())
         self.assertIn("Blocklist database", self.status_log_text())
 
+    def test_apply_unreadable_database_fails_without_put(self):
+        if os.geteuid() == 0:
+            self.skipTest("chmod 0200 does not block reads as root")
+        db_path = self.directory / "blocklist.db"
+        seed_blocklist_db(db_path, ["198.51.100.1"])
+        db_path.chmod(0o200)
+        self.addCleanup(lambda: db_path.chmod(0o644) if db_path.exists() else None)
+        result = subprocess.run(
+            ["bash", str(self.directory / "bin" / "ngnix.sh")],
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.updates, [])
+        self.assertIn("unreadable", result.stderr.lower())
+        self.assertIn("Blocklist database not found or unreadable", self.status_log_text())
+
     def test_apply_query_failure_fails_loudly_without_put(self):
         (self.directory / "blocklist.db").write_text("not a sqlite database")
         result = subprocess.run(
@@ -686,6 +752,56 @@ class AccessListUpdateTest(FailurePathsMixin, unittest.TestCase):
         self.assertEqual(self.updates, [])
         self.assertIn("Failed to read active IPs", result.stderr)
         self.assertIn("Failed to read active IPs", self.status_log_text())
+        self.assertNotIn("failed at line", result.stderr)
+
+    def assert_blocklist_read_failure(self, hook_body, message):
+        hook = self.directory / "hook.sh"
+        hook.write_text(hook_body)
+        result = self.run_script(env_extra={"BASH_ENV": str(hook)})
+        self.assert_fails_loudly(result)
+        self.assertIn(message, result.stderr)
+        self.assertIn(message, self.status_log_text())
+
+    def test_apply_unwritable_valid_ips_file_fails_without_put(self):
+        # A directory where the output file goes blocks the write, even for root.
+        self.assert_blocklist_read_failure(
+            'mktemp() {\n'
+            '  [[ "${1:-}" == -d ]] || { command mktemp "$@"; return; }\n'
+            '  local dir\n'
+            '  dir=$(command mktemp -d) && command mkdir "$dir/valid_ips_file" && echo "$dir"\n'
+            '}\n',
+            "Failed to write valid IPs file",
+        )
+
+    def test_apply_query_failing_after_partial_output_fails_without_put(self):
+        self.assert_blocklist_read_failure(
+            "sqlite3() { echo 198.51.100.1; return 1; }\n", "Failed to read active IPs"
+        )
+
+    def test_apply_and_dry_run_work_without_legacy_blocklist_modules(self):
+        for legacy in ("blocklist.sh", "ipv4_validator.sh"):
+            self.assertFalse((self.directory / "lib" / legacy).exists())
+        seed_blocklist_db(self.directory / "blocklist.db", ["198.51.100.1", "garbage", "10.0.0.2\r"])
+
+        preview = subprocess.run(
+            ["bash", str(self.directory / "bin" / "ngnix.sh"), "--dry-run"],
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(preview.returncode, 0, msg=preview.stderr)
+        self.assertEqual(self.updates, [])
+        preview_denies = {r["address"] for r in json.loads(preview.stdout)["clients"] if r["directive"] == "deny"}
+        self.assertIn("198.51.100.1", preview_denies)
+        self.assertIn("10.0.0.2\\r", preview.stderr)
+
+        applied = subprocess.run(
+            ["bash", str(self.directory / "bin" / "ngnix.sh")],
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(applied.returncode, 0, msg=applied.stderr)
+        self.assertEqual(len(self.updates), 1)
+        applied_denies = {r["address"] for r in self.updates[0]["clients"] if r["directive"] == "deny"}
+        self.assertEqual(applied_denies, {"198.51.100.1", "203.0.113.7"})
+        self.assertIn("2 malformed line(s) rejected", self.status_log_text())
 
     def test_dry_run_after_import_matches_imported_ips(self):
         shutil.copy(IMPORT_SCRIPT, self.directory / "bin" / IMPORT_SCRIPT.name)
@@ -1223,6 +1339,50 @@ class RollbackTest(FailurePathsMixin, unittest.TestCase):
         ])
 
 
+def make_fixed_backup_date_bin(directory, fixed_ts="20261230_120000"):
+    """Put a fake `date` on a temp bin dir that pins UTC backup timestamps."""
+    real_date = shutil.which("date")
+    fake_bin = directory / "fake_date_bin"
+    fake_bin.mkdir(exist_ok=True)
+    fake_date = fake_bin / "date"
+    fake_date.write_text(
+        "#!/usr/bin/env bash\n"
+        'if [[ "$*" == "+%Y%m%d_%H%M%S" || "$*" == "-u +%Y%m%d_%H%M%S" ]]; then\n'
+        f'  printf "%s\\n" "{fixed_ts}"\n'
+        "  exit 0\n"
+        "fi\n"
+        f'exec "{real_date}" "$@"\n'
+    )
+    fake_date.chmod(0o755)
+    return f"{fake_bin}:{os.environ['PATH']}"
+
+
+def bump_mtime_past(path, reference):
+    """Ensure `path` has a strictly newer mtime than `reference`."""
+    ref_ns = reference.stat().st_mtime_ns
+    target_ns = max(path.stat().st_mtime_ns, ref_ns + 1_000_000_000)
+    os.utime(path, ns=(target_ns, target_ns))
+
+
+def assert_same_second_db_backup_collision(
+    test_case, run_first, run_second, fixed_ts="20261230_120000"
+):
+    """Run two DB-mutating commands under a pinned backup timestamp and return both backups."""
+    env_extra = {"PATH": make_fixed_backup_date_bin(test_case.directory, fixed_ts)}
+    first = run_first(env_extra)
+    test_case.assertEqual(first.returncode, 0, msg=first.stderr)
+    first_backup = test_case.backup_dir / f"blocklist_{fixed_ts}.db"
+    test_case.assertTrue(first_backup.exists())
+
+    # Guarantee the second run sees the DB as strictly newer than the first copy.
+    bump_mtime_past(test_case.db_path, first_backup)
+    second = run_second(env_extra)
+    test_case.assertEqual(second.returncode, 0, msg=second.stderr)
+    second_backup = test_case.backup_dir / f"blocklist_{fixed_ts}_1.db"
+    test_case.assertTrue(second_backup.exists())
+    return first_backup, second_backup
+
+
 class ScrapeTest(unittest.TestCase):
     """Harness for logs_reader_access_list.sh with fixture log files, no Docker."""
 
@@ -1242,10 +1402,11 @@ class ScrapeTest(unittest.TestCase):
             "LINES_TO_READ=1000\n"
         )
 
-    def run_scrape(self, *args):
+    def run_scrape(self, *args, env_extra=None):
         return subprocess.run(
             ["bash", str(self.directory / "bin" / "logs_reader_access_list.sh"), *args],
             capture_output=True, text=True, timeout=10,
+            env={**os.environ, **(env_extra or {})},
         )
 
     def test_scrape_extracts_client_ips_from_fixture_log(self):
@@ -1298,6 +1459,49 @@ class ScrapeTest(unittest.TestCase):
         rows = query_blocklist_rows(self.db_path)
         self.assertEqual(set(rows.keys()), {"203.0.113.5", "198.51.100.2"})
 
+    def test_scrape_rejects_leading_zero_ipv4_without_octal_error(self):
+        fixture = self.directory / "fixture.log"
+        fixture.write_text(
+            "[Client 08.09.1.1] bad leading zero\n"
+            "[Client 008.1.1.1] bad triple digit leading zero\n"
+            "[Client 010.1.1.1] bad octal-looking\n"
+            "[Client 0.0.0.0] valid zero\n"
+            "[Client 10.0.0.1] valid ten\n"
+        )
+
+        result = self.run_scrape(str(fixture))
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        rows = query_blocklist_rows(self.db_path)
+        self.assertEqual(set(rows.keys()), {"0.0.0.0", "10.0.0.1"})
+        for bad_ip in ("08.09.1.1", "008.1.1.1", "010.1.1.1"):
+            self.assertIn(f"Skipping malformed IP: {bad_ip}", result.stderr)
+        self.assertNotIn("value too great for base", result.stderr)
+
+    def test_scrape_works_without_backup_naming_or_retired_ipv4_module(self):
+        (self.directory / "lib" / "backup_naming.sh").unlink()
+        self.assertFalse((self.directory / "lib" / "ipv4_validator.sh").exists())
+        fixture = self.directory / "fixture.log"
+        fixture.write_text("[Client 203.0.113.5] denied\n")
+
+        result = self.run_scrape(str(fixture))
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertIn("203.0.113.5", query_blocklist_rows(self.db_path))
+        self.assertEqual(len(list(self.backup_dir.glob("blocklist_*.db"))), 1)
+
+    def test_scrape_same_second_backup_collision_appends_sequence_suffix(self):
+        first_log = self.directory / "first.log"
+        first_log.write_text("[Client 203.0.113.5] first hit\n")
+        second_log = self.directory / "second.log"
+        second_log.write_text("[Client 198.51.100.2] second hit\n")
+
+        first_backup, second_backup = assert_same_second_db_backup_collision(
+            self,
+            lambda env_extra: self.run_scrape(str(first_log), env_extra=env_extra),
+            lambda env_extra: self.run_scrape(str(second_log), env_extra=env_extra),
+        )
+        self.assertEqual(set(query_blocklist_rows(first_backup).keys()), {"203.0.113.5"})
+        self.assertEqual(set(query_blocklist_rows(second_backup).keys()), {"203.0.113.5", "198.51.100.2"})
+
     # --- Ticket #11: Adapter seam, zero-match handling, conditional env ---
 
     def test_zero_match_fixture_does_not_abort(self):
@@ -1311,6 +1515,23 @@ class ScrapeTest(unittest.TestCase):
 
         result = self.run_scrape(str(fixture))
         self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertEqual(query_blocklist_rows(self.db_path), {})
+
+    def test_vanished_entries_file_fails_instead_of_inserting_nothing(self):
+        fixture = self.directory / "fixture.log"
+        fixture.write_text("[Client 203.0.113.5] denied\n")
+        dir_record = self.directory / "tmp_dir_path"
+        hook = self.directory / "hook.sh"
+        # Delete entries.tsv when the insert asks for its SQL file.
+        hook.write_text(
+            "mktemp() {\n"
+            f"  if [[ $# -eq 0 ]]; then rm -f \"$(cat '{dir_record}')/entries.tsv\"; command mktemp\n"
+            f"  else command mktemp \"$@\" | tee '{dir_record}'; fi\n"
+            "}\n"
+        )
+        result = self.run_scrape(str(fixture), env_extra={"BASH_ENV": str(hook)})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Failed to read entries file", result.stderr)
         self.assertEqual(query_blocklist_rows(self.db_path), {})
 
     def test_file_mode_without_docker_vars(self):
@@ -1918,6 +2139,59 @@ class MainPipelineTest(unittest.TestCase):
                 self.assertIn(f"{name} must be an absolute path", result.stderr)
                 self.assertEqual(status, "")
 
+    def test_pipeline_apply_validates_active_blocklist_without_legacy_modules(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            self.directory = directory
+            self.current = {
+                "name": "block-up",
+                "satisfy_any": True,
+                "pass_auth": True,
+                "items": [],
+                "clients": [{"directive": "allow", "address": "all"}],
+            }
+            setup_sandbox(directory, REPO_ROOT / "bin" / "main.sh", SCRIPT, SCRAPE_SCRIPT)
+            for legacy in ("blocklist.sh", "ipv4_validator.sh"):
+                self.assertFalse((directory / "lib" / legacy).exists())
+            start_mock_npm(self)
+            with (directory / ".env").open("a") as env_file:
+                env_file.write("DOCKER_CONTAINER_NAME=fake\nDOCKER_CONTAINER_LOG=/var/log/fake.log\n"
+                               "FILTER_PATTERN=denied\nLINES_TO_READ=1000\n")
+            # A function, not a PATH entry: main.sh pins PATH ahead of any fake binary.
+            hook = directory / "fake_docker.sh"
+            hook.write_text(
+                "docker() {\n"
+                '  if [[ "$1" == container ]]; then echo true; return; fi\n'
+                "  echo '[Client 203.0.113.5] denied'\n"
+                "  echo '[Client 198.51.100.99] denied'\n"
+                "}\n"
+            )
+            entries = [
+                ("198.51.100.1", "2026-12-01T00:00:00Z", "active", ""),
+                ("198.51.100.99", "2026-12-01T00:00:00Z", "revoked", "2026-12-02T00:00:00Z"),
+                ("10.0.0.2\r", "", "", ""),
+                ("08.09.1.1", "", "", ""),
+            ]
+            seed_blocklist_db(directory / "blocklist.db", entries)
+
+            result = subprocess.run(
+                ["bash", str(directory / "bin" / "main.sh")],
+                capture_output=True, text=True, timeout=10,
+                env={**os.environ, "BASH_ENV": str(hook)},
+            )
+            self.assertEqual(result.returncode, 0, msg=result.stderr)
+            self.assertEqual(len(self.updates), 1)
+            denies = {r["address"] for r in self.updates[0]["clients"] if r["directive"] == "deny"}
+            # The new IP is scraped and applied; the revoked one seen again stays revoked.
+            self.assertEqual(denies, {"198.51.100.1", "203.0.113.5"})
+            status = (directory / "pipeline_status.log").read_text()
+            self.assertIn("2 malformed line(s) rejected", status)
+            self.assertIn("Pipeline completed successfully", status)
+            self.assertEqual(
+                set(query_blocklist_rows(directory / "blocklist.db").keys()),
+                {row[0] for row in entries} | {"203.0.113.5"},
+            )
+
 
 def run_bash(script, *modules, strict=True, input=None):
     """Source the named lib/ modules in a fresh bash and run script."""
@@ -1927,9 +2201,6 @@ def run_bash(script, *modules, strict=True, input=None):
         ["bash", "-c", f"{mode}\n{sources}\n{script}"],
         input=input, capture_output=True, text=True, timeout=10,
     )
-
-
-BLOCKLIST_MODULES = ("ipv4_validator.sh", "blocklist.sh")
 
 
 class BackupNamingTest(unittest.TestCase):
@@ -2268,129 +2539,12 @@ echo "missing_put=$?"
         self.assertEqual(list(self.dir.glob("*.json")), [])
 
 
-class BlocklistReadTest(unittest.TestCase):
-    """lib/blocklist.sh read_blocklist contract, driven directly through bash."""
-
-    def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        self.dir = Path(self.temp.name)
-
-    def test_read_blocklist_separates_valid_and_malformed_without_globals_or_warnings(self):
-        blocklist = self.dir / "client_ips.txt"
-        valid_out = self.dir / "valid.txt"
-        malformed_out = self.dir / "malformed.txt"
-        raw = b"198.51.100.1\n\n10.0.0.1\r\n\r\n   \ngarbage\n203.0.113.9"
-        blocklist.write_bytes(raw)
-
-        result = run_bash(
-            f"""read_blocklist '{blocklist}' '{valid_out}' '{malformed_out}'
-printf 'has_global=%s\n' "${{MALFORMED_LINES+yes}}"
-""", *BLOCKLIST_MODULES,
-        )
-        self.assertEqual(result.returncode, 0, msg=result.stderr)
-        self.assertEqual(result.stderr, "")
-        self.assertEqual(result.stdout.strip(), "has_global=")
-        self.assertEqual(valid_out.read_bytes(), b"198.51.100.1\n203.0.113.9\n")
-        self.assertEqual(malformed_out.read_bytes(), b"10.0.0.1\r\n\r\n   \ngarbage\n")
-        self.assertEqual(blocklist.read_bytes(), raw)
-
-    def test_read_blocklist_returns_error_on_invalid_paths_and_args(self):
-        blocklist = self.dir / "client_ips.txt"
-        blocklist.write_text("198.51.100.1\n")
-        missing = self.dir / "missing.txt"
-        valid_out = self.dir / "valid.txt"
-        malformed_out = self.dir / "malformed.txt"
-        missing_dir_out = self.dir / "no-such-dir" / "out.txt"
-
-        result = run_bash(
-            f"""read_blocklist '' '{valid_out}' '{malformed_out}'
-echo "empty_arg=$?"
-read_blocklist '{missing}' '{valid_out}' '{malformed_out}'
-echo "missing=$?"
-read_blocklist '{self.dir}' '{valid_out}' '{malformed_out}'
-echo "dir=$?"
-read_blocklist '{blocklist}' '{missing_dir_out}' '{malformed_out}'
-echo "bad_valid_out=$?"
-read_blocklist '{blocklist}' '{valid_out}' '{missing_dir_out}'
-echo "bad_malformed_out=$?"
-""", *BLOCKLIST_MODULES, strict=False,
-        )
-        self.assertEqual(
-            result.stdout.strip().splitlines(),
-            ["empty_arg=1", "missing=1", "dir=1", "bad_valid_out=1", "bad_malformed_out=1"],
-            msg=result.stderr,
-        )
-
-    def test_read_blocklist_returns_error_on_unreadable_file(self):
-        if os.geteuid() == 0:
-            self.skipTest("chmod 0200 does not block reads as root")
-        blocklist = self.dir / "client_ips.txt"
-        blocklist.write_text("198.51.100.1\n")
-        blocklist.chmod(0o200)
-        self.addCleanup(lambda: blocklist.chmod(0o644) if blocklist.exists() else None)
-        valid_out = self.dir / "valid.txt"
-        malformed_out = self.dir / "malformed.txt"
-
-        result = run_bash(
-            f"read_blocklist '{blocklist}' '{valid_out}' '{malformed_out}'", *BLOCKLIST_MODULES, strict=False,
-        )
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("Failed to read blocklist", result.stderr)
-
-    def test_read_blocklist_preserves_binary_malformed_line_bytes(self):
-        blocklist = self.dir / "client_ips.txt"
-        valid_out = self.dir / "valid.txt"
-        malformed_out = self.dir / "malformed.txt"
-        raw = b"198.51.100.1\ngarbage\n\xff\r\n203.0.113.7\n"
-        blocklist.write_bytes(raw)
-
-        result = run_bash(
-            f"read_blocklist '{blocklist}' '{valid_out}' '{malformed_out}'", *BLOCKLIST_MODULES,
-        )
-        self.assertEqual(result.returncode, 0, msg=result.stderr)
-        self.assertEqual(valid_out.read_bytes(), b"198.51.100.1\n203.0.113.7\n")
-        self.assertEqual(malformed_out.read_bytes(), b"garbage\n\xff\r\n")
-        self.assertEqual(blocklist.read_bytes(), raw)
-
-
-class Ipv4ValidatorTest(unittest.TestCase):
-    """lib/ipv4_validator.sh validates IPv4 strings only and performs no file I/O."""
-
-    def test_validate_ipv4_checks_address_syntax_and_octet_range(self):
-        result = run_bash(
-            """for addr in 0.0.0.0 198.51.100.1 255.255.255.255; do
-  validate_ipv4 "$addr" || { echo "expected valid: $addr" >&2; exit 1; }
-done
-for bad in '' 'not-an-ip' '1.2.3' '256.0.0.1' $'198.51.100.1\\r' ' 198.51.100.1 '; do
-  if validate_ipv4 "$bad"; then echo "expected invalid: $bad" >&2; exit 1; fi
-done
-""",
-            "ipv4_validator.sh",
-        )
-        self.assertEqual(result.returncode, 0, msg=result.stderr)
-
-    def test_validate_ipv4_rejects_leading_zero_octets_without_bash_errors(self):
-        result = run_bash(
-            """for addr in 0.0.0.0 10.0.0.1; do
-  validate_ipv4 "$addr" || { echo "expected valid: $addr" >&2; exit 1; }
-done
-for bad in 08.09.1.1 008.1.1.1 010.1.1.1; do
-  if validate_ipv4 "$bad"; then echo "expected invalid: $bad" >&2; exit 1; fi
-done
-""",
-            "ipv4_validator.sh",
-        )
-        self.assertEqual(result.returncode, 0, msg=result.stderr)
-        self.assertEqual(result.stderr, "")
-
-
 class IpExtractorTest(unittest.TestCase):
     """lib/ip_extractor.sh extracts and validates Client IPs from log lines on stdin."""
 
     def run_extractor(self, log_text, *, prefix="", suffix="", strict=True):
         return run_bash(
-            f"{prefix}extract_client_ip_lines{suffix}", "ipv4_validator.sh", "ip_extractor.sh",
+            f"{prefix}extract_client_ip_lines{suffix}", "blocklist_db.sh", "ip_extractor.sh",
             strict=strict, input=log_text,
         )
 
@@ -2532,6 +2686,93 @@ class BlocklistImportTest(unittest.TestCase):
         self.assertIn("Unique valid IPs: 3", result.stdout)
         self.assertIn("Imported rows: 3", result.stdout)
 
+    def test_import_works_without_legacy_blocklist_or_ipv4_modules(self):
+        self.assertFalse((self.directory / "lib" / "blocklist.sh").exists())
+        self.assertFalse((self.directory / "lib" / "ipv4_validator.sh").exists())
+        source = self.directory / "client_ips.txt"
+        source.write_text("198.51.100.2\n203.0.113.5\n198.51.100.2\nnot-an-ip\n")
+
+        result = self.run_import()
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertEqual(set(query_blocklist_rows(self.db_path).keys()), {"198.51.100.2", "203.0.113.5"})
+        self.assertEqual(result.stdout.splitlines(), [
+            "Valid lines: 3",
+            "Unique valid IPs: 2",
+            "Malformed lines: 1",
+            "Imported rows: 2",
+            f"Database created: {self.db_path}",
+        ])
+
+    def test_import_rejects_leading_zero_ipv4_without_octal_error(self):
+        source = self.directory / "client_ips.txt"
+        source.write_text("08.09.1.1\n008.1.1.1\n010.1.1.1\n0.0.0.0\n10.0.0.1\n")
+
+        result = self.run_import()
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertEqual(set(query_blocklist_rows(self.db_path).keys()), {"0.0.0.0", "10.0.0.1"})
+        for bad_ip in ("08.09.1.1", "008.1.1.1", "010.1.1.1"):
+            self.assertIn(f"Rejecting malformed line in {source}: '{bad_ip}'", result.stderr)
+        self.assertNotIn("value too great for base", result.stderr)
+        self.assertIn("Valid lines: 2", result.stdout)
+        self.assertIn("Malformed lines: 3", result.stdout)
+        self.assertIn("Imported rows: 2", result.stdout)
+
+    def test_import_handles_raw_binary_malformed_line_without_modifying_source(self):
+        source = self.directory / "client_ips.txt"
+        raw = b"198.51.100.1\ngarbage\n\xff\r\n203.0.113.7\n"
+        source.write_bytes(raw)
+
+        result = subprocess.run(
+            ["bash", str(self.directory / "bin" / "import_blocklist.sh")],
+            capture_output=True, text=False, timeout=10,
+            env={**os.environ},
+        )
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertEqual(source.read_bytes(), raw)
+        self.assertEqual(set(query_blocklist_rows(self.db_path).keys()), {"198.51.100.1", "203.0.113.7"})
+        self.assertIn(b"garbage", result.stderr)
+        self.assertIn(b"\xff\\r", result.stderr)
+        self.assertIn(b"Malformed lines: 2", result.stdout)
+        self.assertIn(b"Imported rows: 2", result.stdout)
+
+    def test_import_rejects_unreadable_source_and_directory_source(self):
+        src_dir = self.directory / "source_dir"
+        src_dir.mkdir()
+        dir_result = self.run_import(str(src_dir))
+        self.assertNotEqual(dir_result.returncode, 0)
+        self.assertIn("not found or unreadable", dir_result.stderr)
+        self.assertEqual(list(self.directory.glob("blocklist.db*")), [])
+
+        if os.geteuid() != 0:
+            unreadable = self.directory / "unreadable.txt"
+            unreadable.write_text("198.51.100.1\n")
+            unreadable.chmod(0o200)
+            self.addCleanup(lambda: unreadable.chmod(0o600))
+            result = self.run_import(str(unreadable))
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("not found or unreadable", result.stderr)
+            self.assertEqual(list(self.directory.glob("blocklist.db*")), [])
+
+    def test_import_fails_when_source_vanishes_after_the_checks(self):
+        source = self.directory / "client_ips.txt"
+        source.write_text("198.51.100.2\n")
+        fake_bin = self.directory / "fake-bin"
+        fake_bin.mkdir()
+        shim = fake_bin / "mktemp"
+        shim.write_text(
+            "#!/usr/bin/env bash\n"
+            f"[[ \"$*\" == *.import.* ]] && rm -f '{source}'\n"
+            f"exec {shutil.which('mktemp')} \"$@\"\n"
+        )
+        shim.chmod(0o755)
+
+        result = self.run_import(env_extra={"PATH": f"{fake_bin}:{os.environ['PATH']}"})
+        self.assertNotEqual(result.returncode, 0, msg=result.stdout)
+        self.assertFalse(source.exists())
+        self.assertIn("Failed to read blocklist file", result.stderr)
+        self.assertFalse(self.db_path.exists())
+        self.assertEqual(list(self.directory.glob("blocklist.db.import.*")), [])
+
     def test_import_refuses_when_database_already_exists(self):
         source = self.directory / "client_ips.txt"
         source.write_text("198.51.100.2\n")
@@ -2567,25 +2808,35 @@ class BlocklistImportTest(unittest.TestCase):
 
 
     def test_sigterm_during_import_leaves_no_partial_database(self):
+        self.assert_signal_leaves_no_database(lambda p: p.send_signal(signal.SIGTERM), 143)
+
+    def test_sigint_during_import_leaves_no_partial_database(self):
+        # Ctrl-C signals the whole process group.
+        self.assert_signal_leaves_no_database(lambda p: os.killpg(p.pid, signal.SIGINT), 130)
+
+    def assert_signal_leaves_no_database(self, send, exit_code):
         (self.directory / "client_ips.txt").write_text("198.51.100.2\n")
         ready = self.directory / "ready"
         hook = self.directory / "slow_sqlite.sh"
         # Signals readiness from inside the import, then finishes normally, so
-        # only the SIGTERM can stop the database from being published.
+        # only the signal can stop the database from being published.
         hook.write_text(f"sqlite3() {{ : >'{ready}'; sleep 1; command sqlite3 \"$@\"; }}\n")
         process = subprocess.Popen(
             ["bash", str(self.directory / "bin" / "import_blocklist.sh")],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             env={**os.environ, "BASH_ENV": str(hook)},
+            start_new_session=True,
+            # bash cannot trap a signal that was already ignored when it started.
+            preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL),
         )
         self.addCleanup(process.kill)
         deadline = time.monotonic() + 10
         while not ready.exists() and time.monotonic() < deadline:
             time.sleep(0.01)
         self.assertTrue(ready.exists())
-        process.send_signal(signal.SIGTERM)
+        send(process)
         process.communicate(timeout=10)
-        self.assertEqual(process.returncode, 143)
+        self.assertEqual(process.returncode, exit_code)
         self.assertFalse(self.db_path.exists())
         self.assertEqual(list(self.directory.glob("blocklist.db.import.*")), [])
 
@@ -2705,6 +2956,42 @@ class RevokeIpTest(unittest.TestCase):
         self.assertIn("Invalid IPv4", result.stderr)
         self.assertNotIn("Reminder", result.stdout)
         self.assertFalse(self.backup_dir.exists())
+
+    def test_revoke_rejects_leading_zero_and_malformed_ipv4_without_octal_error(self):
+        seed_blocklist_db(self.db_path, ["198.51.100.2"])
+        for bad_ip in ("08.09.1.1", "008.1.1.1", "010.1.1.1", "198.51.100.2\r", " 198.51.100.2 ", "not-an-ip"):
+            with self.subTest(bad_ip=bad_ip):
+                result = self.run_revoke(bad_ip)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Invalid IPv4", result.stderr)
+                self.assertNotIn("value too great for base", result.stderr)
+                self.assertNotIn("Reminder", result.stdout)
+                self.assertFalse(self.backup_dir.exists())
+
+    def test_revoke_works_without_backup_naming_or_retired_ipv4_module(self):
+        (self.directory / "lib" / "backup_naming.sh").unlink()
+        self.assertFalse((self.directory / "lib" / "ipv4_validator.sh").exists())
+        seed_blocklist_db(self.db_path, ["203.0.113.5"])
+
+        result = self.run_revoke("203.0.113.5")
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertNotEqual(query_blocklist_rows(self.db_path)["203.0.113.5"]["revoked_at"], "")
+        self.assertEqual(len(list(self.backup_dir.glob("blocklist_*.db"))), 1)
+
+    def test_revoke_same_second_backup_collision_appends_sequence_suffix(self):
+        seed_blocklist_db(self.db_path, ["203.0.113.5", "198.51.100.2"])
+
+        first_backup, second_backup = assert_same_second_db_backup_collision(
+            self,
+            lambda env_extra: self.run_revoke("203.0.113.5", env_extra=env_extra),
+            lambda env_extra: self.run_revoke("198.51.100.2", env_extra=env_extra),
+        )
+        first_rows = query_blocklist_rows(first_backup)
+        self.assertNotEqual(first_rows["203.0.113.5"]["revoked_at"], "")
+        self.assertEqual(first_rows["198.51.100.2"]["revoked_at"], "")
+        second_rows = query_blocklist_rows(second_backup)
+        self.assertNotEqual(second_rows["203.0.113.5"]["revoked_at"], "")
+        self.assertNotEqual(second_rows["198.51.100.2"]["revoked_at"], "")
 
     def test_revoke_fails_when_database_missing_without_creating_it(self):
         result = self.run_revoke("203.0.113.5")
