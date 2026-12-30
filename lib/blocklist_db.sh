@@ -205,6 +205,71 @@ SQL
   fi
 }
 
+# Read active (non-revoked) Client IPs from <db_file>, validate each with
+# validate_ipv4, write only valid IPs to <valid_ips_file>, and report any
+# Malformed Lines on stderr (and via optional <log_function>, with \r escaped
+# visibly as \r). Never modifies or deletes rows (ADR-0001), and never creates
+# <db_file>. Prints the number of rejected malformed lines to stdout.
+# Usage: blocklist_db_read_active <db_file> <valid_ips_file> [log_function]
+blocklist_db_read_active() {
+  local db_file="${1:-}"
+  local valid_ips_file="${2:-}"
+  local log_fn="${3:-}"
+  if [[ -z "$db_file" || -z "$valid_ips_file" ]]; then
+    echo "Error: db_file and valid_ips_file are required" >&2
+    return 1
+  fi
+  if ! blocklist_db_require_exists "$db_file"; then
+    [[ -z "$log_fn" ]] || "$log_fn" "ERROR: Blocklist database not found or unreadable at $db_file"
+    return 1
+  fi
+
+  local raw_file
+  raw_file=$(mktemp) || {
+    echo "Error: Failed to create temporary file" >&2
+    [[ -z "$log_fn" ]] || "$log_fn" "ERROR: Failed to create temporary file"
+    return 1
+  }
+
+  if ! blocklist_db_list_active "$db_file" >"$raw_file"; then
+    rm -f "$raw_file"
+    [[ -z "$log_fn" ]] || "$log_fn" "ERROR: Failed to read active IPs from $db_file"
+    return 1
+  fi
+
+  local line
+  local -a malformed_lines=()
+  {
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      [[ -z "$line" ]] && continue
+      if validate_ipv4 "$line"; then
+        printf '%s\n' "$line"
+      else
+        malformed_lines+=("$line")
+      fi
+    done <"$raw_file"
+  } >"$valid_ips_file" || {
+    rm -f "$raw_file"
+    echo "Error: Failed to write valid IPs file: $valid_ips_file" >&2
+    [[ -z "$log_fn" ]] || "$log_fn" "ERROR: Failed to write valid IPs file: $valid_ips_file"
+    return 1
+  }
+  rm -f "$raw_file"
+
+  local count=${#malformed_lines[@]}
+  if ((count > 0)); then
+    [[ -z "$log_fn" ]] || "$log_fn" "WARNING: ${count} malformed line(s) rejected in $db_file"
+    local malformed escaped
+    for malformed in "${malformed_lines[@]}"; do
+      escaped="${malformed//$'\r'/\\r}"
+      echo "WARNING: Rejecting malformed line in $db_file: '$escaped'" >&2
+      [[ -z "$log_fn" ]] || "$log_fn" "WARNING: Rejected malformed line: '$escaped'"
+    done
+  fi
+
+  printf '%s\n' "$count"
+}
+
 # Soft-revoke one active Client IP by setting revoked_at to a UTC timestamp.
 # Fails cleanly for invalid IPv4, missing DB, unknown IP, or already-revoked IP.
 # Returns 0 on success, 2 if already revoked, 1 on any other failure.

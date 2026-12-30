@@ -11,8 +11,6 @@ source "$REPO_ROOT/lib/env.sh"
 source "$REPO_ROOT/lib/backup_naming.sh"
 source "$REPO_ROOT/lib/npm_client.sh"
 source "$REPO_ROOT/lib/payload_builder.sh"
-source "$REPO_ROOT/lib/ipv4_validator.sh"
-source "$REPO_ROOT/lib/blocklist.sh"
 source "$REPO_ROOT/lib/blocklist_db.sh"
 resolve_paths "$REPO_ROOT" || exit 1
 init_env "$CONFIG_DIR" NPM_URL NPM_EMAIL NPM_PASSWORD ACCESS_LIST_ID
@@ -69,11 +67,6 @@ main() {
   fi
 
   # --- Read active entries from blocklist.db and validate at the trust boundary ---
-  if ! blocklist_db_require_exists "$DB_FILE"; then
-    log_status "ERROR: Blocklist database not found or unreadable at $DB_FILE"
-    exit 1
-  fi
-
   local tmp_dir
   tmp_dir=$(mktemp -d) || {
     echo "ERROR: Failed to create temporary file" >&2
@@ -83,9 +76,7 @@ main() {
   # shellcheck disable=SC2064
   trap "rm -rf '$tmp_dir'" EXIT
   local deny_rules_file="$tmp_dir/deny_rules_file"
-  local active_ips_file="$tmp_dir/active_ips_file"
   local valid_ips_file="$tmp_dir/valid_ips_file"
-  local malformed_file="$tmp_dir/malformed_file"
   local current_deny_file="$tmp_dir/current_deny_file"
   printf '%s\n' "$CURRENT_DENY_IPS_JSON" >"$current_deny_file" || {
     echo "ERROR: Failed to write temporary deny IP file" >&2
@@ -93,24 +84,9 @@ main() {
     exit 1
   }
 
-  blocklist_db_list_active "$DB_FILE" >"$active_ips_file" || {
-    echo "ERROR: Failed to read active IPs from $DB_FILE" >&2
-    log_status "ERROR: Failed to read active IPs from $DB_FILE"
-    exit 1
-  }
-
   # Read and validate each active Blocklist entry through the Blocklist module;
   # malformed lines are rejected loudly and never deleted (ADR-0001).
-  read_blocklist "$active_ips_file" "$valid_ips_file" "$malformed_file" || {
-    echo "ERROR: Failed to read or process active IPs from $DB_FILE" >&2
-    log_status "ERROR: Failed to read or process active IPs from $DB_FILE"
-    exit 1
-  }
-  report_malformed_lines "$malformed_file" "$DB_FILE" log_status >/dev/null || {
-    echo "ERROR: Failed to count malformed lines in $DB_FILE" >&2
-    log_status "ERROR: Failed to count malformed lines in $DB_FILE"
-    exit 1
-  }
+  blocklist_db_read_active "$DB_FILE" "$valid_ips_file" log_status >/dev/null || exit 1
 
   # Build deny rules from validated IPs, excluding already-existing denies.
   # Pass existing denies via --slurpfile, not --argjson, to avoid the 128 KiB arg limit.

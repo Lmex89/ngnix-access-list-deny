@@ -626,6 +626,56 @@ class AccessListUpdateTest(FailurePathsMixin, unittest.TestCase):
         self.assertIn("999.999.999.999", result.stderr)
         self.assertIn("2 malformed line(s) rejected", self.status_log_text())
 
+    def test_apply_rejects_leading_zero_and_boundary_octets_without_bash_errors(self):
+        entries = [
+            "0.0.0.0", "10.0.0.1", "255.255.255.255",
+            "08.09.1.1", "008.1.1.1", "010.1.1.1", "256.0.0.1",
+            "203.0.113.7",
+        ]
+        result, denies = self.run_apply_with_blocklist(entries)
+        self.assertEqual(denies, {"0.0.0.0", "10.0.0.1", "255.255.255.255"})
+        self.assertNotIn("value too great for base", result.stderr.lower())
+        for bad in ("08.09.1.1", "008.1.1.1", "010.1.1.1", "256.0.0.1"):
+            self.assertIn(f"'{bad}'", result.stderr)
+        self.assertIn("4 malformed line(s) rejected", self.status_log_text())
+        self.assertEqual(set(query_blocklist_rows(self.directory / "blocklist.db").keys()), set(entries))
+
+    def test_apply_rejects_raw_non_ascii_bytes_and_preserves_valid_ips(self):
+        db_path = self.directory / "blocklist.db"
+        seed_blocklist_db(db_path, ["198.51.100.1", "203.0.113.7"])
+        conn = sqlite3.connect(str(db_path))
+        try:
+            conn.execute(
+                "INSERT INTO blocklist (ip, created_at, first_log_line, revoked_at) "
+                "VALUES (CAST(X'FF0D' AS TEXT), '', '', '')"
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        result = subprocess.run(
+            ["bash", str(self.directory / "bin" / "ngnix.sh")],
+            capture_output=True, timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, msg=result.stderr.decode("utf-8", errors="replace"))
+        self.assertEqual(len(self.updates), 1)
+        denies = {r["address"] for r in self.updates[0]["clients"] if r["directive"] == "deny"}
+        self.assertEqual(denies, {"198.51.100.1", "203.0.113.7"})
+        self.assertIn(b"'\xff\\r'", result.stderr)
+        status_bytes = (self.directory / "pipeline_status.log").read_bytes()
+        self.assertIn(b"1 malformed line(s) rejected", status_bytes)
+        self.assertIn(b"WARNING: Rejected malformed line: '\xff\\r'", status_bytes)
+        # Append-only: raw non-ASCII row stays intact in SQLite.
+        conn = sqlite3.connect(str(db_path))
+        try:
+            hex_rows = {
+                row[0] for row in conn.execute("SELECT hex(CAST(ip AS BLOB)) FROM blocklist").fetchall()
+            }
+        finally:
+            conn.close()
+        self.assertIn("FF0D", hex_rows)
+        self.assertEqual(len(hex_rows), 3)
+
     def test_apply_mixed_valid_and_invalid_only_applies_valid(self):
         # Mixed fixture: only well-formed IPs become deny rules; the rest are reported.
         result, denies = self.run_apply_with_blocklist(
@@ -676,6 +726,22 @@ class AccessListUpdateTest(FailurePathsMixin, unittest.TestCase):
         self.assertIn("not found", result.stderr.lower())
         self.assertIn("Blocklist database", self.status_log_text())
 
+    def test_apply_unreadable_database_fails_without_put(self):
+        if os.geteuid() == 0:
+            self.skipTest("chmod 0200 does not block reads as root")
+        db_path = self.directory / "blocklist.db"
+        seed_blocklist_db(db_path, ["198.51.100.1"])
+        db_path.chmod(0o200)
+        self.addCleanup(lambda: db_path.chmod(0o644) if db_path.exists() else None)
+        result = subprocess.run(
+            ["bash", str(self.directory / "bin" / "ngnix.sh")],
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.updates, [])
+        self.assertIn("unreadable", result.stderr.lower())
+        self.assertIn("Blocklist database not found or unreadable", self.status_log_text())
+
     def test_apply_query_failure_fails_loudly_without_put(self):
         (self.directory / "blocklist.db").write_text("not a sqlite database")
         result = subprocess.run(
@@ -686,6 +752,33 @@ class AccessListUpdateTest(FailurePathsMixin, unittest.TestCase):
         self.assertEqual(self.updates, [])
         self.assertIn("Failed to read active IPs", result.stderr)
         self.assertIn("Failed to read active IPs", self.status_log_text())
+
+    def test_apply_and_dry_run_work_without_legacy_blocklist_modules(self):
+        for legacy in ("blocklist.sh", "ipv4_validator.sh"):
+            legacy_path = self.directory / "lib" / legacy
+            if legacy_path.exists():
+                legacy_path.unlink()
+        seed_blocklist_db(self.directory / "blocklist.db", ["198.51.100.1", "garbage", "10.0.0.2\r"])
+
+        preview = subprocess.run(
+            ["bash", str(self.directory / "bin" / "ngnix.sh"), "--dry-run"],
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(preview.returncode, 0, msg=preview.stderr)
+        self.assertEqual(self.updates, [])
+        preview_denies = {r["address"] for r in json.loads(preview.stdout)["clients"] if r["directive"] == "deny"}
+        self.assertIn("198.51.100.1", preview_denies)
+        self.assertIn("10.0.0.2\\r", preview.stderr)
+
+        applied = subprocess.run(
+            ["bash", str(self.directory / "bin" / "ngnix.sh")],
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(applied.returncode, 0, msg=applied.stderr)
+        self.assertEqual(len(self.updates), 1)
+        applied_denies = {r["address"] for r in self.updates[0]["clients"] if r["directive"] == "deny"}
+        self.assertEqual(applied_denies, {"198.51.100.1", "203.0.113.7"})
+        self.assertIn("2 malformed line(s) rejected", self.status_log_text())
 
     def test_dry_run_after_import_matches_imported_ips(self):
         shutil.copy(IMPORT_SCRIPT, self.directory / "bin" / IMPORT_SCRIPT.name)
@@ -1993,6 +2086,48 @@ class MainPipelineTest(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(f"{name} must be an absolute path", result.stderr)
                 self.assertEqual(status, "")
+
+    def test_pipeline_apply_validates_active_blocklist_without_legacy_modules(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            self.directory = directory
+            self.current = {
+                "name": "block-up",
+                "satisfy_any": True,
+                "pass_auth": True,
+                "items": [],
+                "clients": [{"directive": "allow", "address": "all"}],
+            }
+            setup_sandbox(directory, REPO_ROOT / "bin" / "main.sh", SCRIPT)
+            for legacy in ("blocklist.sh", "ipv4_validator.sh"):
+                (directory / "lib" / legacy).unlink()
+            (directory / "bin" / "logs_reader_access_list.sh").write_text(
+                "#!/usr/bin/env bash\nexit 0\n"
+            )
+            start_mock_npm(self)
+            entries = [
+                ("198.51.100.1", "2026-12-01T00:00:00Z", "active", ""),
+                ("198.51.100.99", "2026-12-01T00:00:00Z", "revoked", "2026-12-02T00:00:00Z"),
+                ("10.0.0.2\r", "", "", ""),
+                ("08.09.1.1", "", "", ""),
+            ]
+            seed_blocklist_db(directory / "blocklist.db", entries)
+
+            result = subprocess.run(
+                ["bash", str(directory / "bin" / "main.sh")],
+                capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual(result.returncode, 0, msg=result.stderr)
+            self.assertEqual(len(self.updates), 1)
+            denies = {r["address"] for r in self.updates[0]["clients"] if r["directive"] == "deny"}
+            self.assertEqual(denies, {"198.51.100.1"})
+            status = (directory / "pipeline_status.log").read_text()
+            self.assertIn("2 malformed line(s) rejected", status)
+            self.assertIn("Pipeline completed successfully", status)
+            self.assertEqual(
+                set(query_blocklist_rows(directory / "blocklist.db").keys()),
+                {row[0] for row in entries},
+            )
 
 
 def run_bash(script, *modules, strict=True, input=None):
