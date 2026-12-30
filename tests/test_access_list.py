@@ -1339,6 +1339,25 @@ def bump_mtime_past(path, reference):
     os.utime(path, ns=(target_ns, target_ns))
 
 
+def assert_same_second_db_backup_collision(
+    test_case, run_first, run_second, fixed_ts="20261230_120000"
+):
+    """Run two DB-mutating commands under a pinned backup timestamp and return both backups."""
+    env_extra = {"PATH": make_fixed_backup_date_bin(test_case.directory, fixed_ts)}
+    first = run_first(env_extra)
+    test_case.assertEqual(first.returncode, 0, msg=first.stderr)
+    first_backup = test_case.backup_dir / f"blocklist_{fixed_ts}.db"
+    test_case.assertTrue(first_backup.exists())
+
+    # Guarantee the second run sees the DB as strictly newer than the first copy.
+    bump_mtime_past(test_case.db_path, first_backup)
+    second = run_second(env_extra)
+    test_case.assertEqual(second.returncode, 0, msg=second.stderr)
+    second_backup = test_case.backup_dir / f"blocklist_{fixed_ts}_1.db"
+    test_case.assertTrue(second_backup.exists())
+    return first_backup, second_backup
+
+
 class ScrapeTest(unittest.TestCase):
     """Harness for logs_reader_access_list.sh with fixture log files, no Docker."""
 
@@ -1445,23 +1464,16 @@ class ScrapeTest(unittest.TestCase):
         self.assertEqual(len(list(self.backup_dir.glob("blocklist_*.db"))), 1)
 
     def test_scrape_same_second_backup_collision_appends_sequence_suffix(self):
-        env_extra = {"PATH": make_fixed_backup_date_bin(self.directory, "20261230_120000")}
         first_log = self.directory / "first.log"
         first_log.write_text("[Client 203.0.113.5] first hit\n")
         second_log = self.directory / "second.log"
         second_log.write_text("[Client 198.51.100.2] second hit\n")
 
-        first = self.run_scrape(str(first_log), env_extra=env_extra)
-        self.assertEqual(first.returncode, 0, msg=first.stderr)
-        first_backup = self.backup_dir / "blocklist_20261230_120000.db"
-        self.assertTrue(first_backup.exists())
-
-        # Guarantee the second run sees the DB as strictly newer than the first copy.
-        bump_mtime_past(self.db_path, first_backup)
-        second = self.run_scrape(str(second_log), env_extra=env_extra)
-        self.assertEqual(second.returncode, 0, msg=second.stderr)
-        second_backup = self.backup_dir / "blocklist_20261230_120000_1.db"
-        self.assertTrue(second_backup.exists())
+        first_backup, second_backup = assert_same_second_db_backup_collision(
+            self,
+            lambda env_extra: self.run_scrape(str(first_log), env_extra=env_extra),
+            lambda env_extra: self.run_scrape(str(second_log), env_extra=env_extra),
+        )
         self.assertEqual(set(query_blocklist_rows(first_backup).keys()), {"203.0.113.5"})
         self.assertEqual(set(query_blocklist_rows(second_backup).keys()), {"203.0.113.5", "198.51.100.2"})
 
@@ -2884,19 +2896,13 @@ class RevokeIpTest(unittest.TestCase):
         self.assertEqual(len(list(self.backup_dir.glob("blocklist_*.db"))), 1)
 
     def test_revoke_same_second_backup_collision_appends_sequence_suffix(self):
-        env_extra = {"PATH": make_fixed_backup_date_bin(self.directory, "20261230_120000")}
         seed_blocklist_db(self.db_path, ["203.0.113.5", "198.51.100.2"])
 
-        first = self.run_revoke("203.0.113.5", env_extra=env_extra)
-        self.assertEqual(first.returncode, 0, msg=first.stderr)
-        first_backup = self.backup_dir / "blocklist_20261230_120000.db"
-        self.assertTrue(first_backup.exists())
-
-        bump_mtime_past(self.db_path, first_backup)
-        second = self.run_revoke("198.51.100.2", env_extra=env_extra)
-        self.assertEqual(second.returncode, 0, msg=second.stderr)
-        second_backup = self.backup_dir / "blocklist_20261230_120000_1.db"
-        self.assertTrue(second_backup.exists())
+        first_backup, second_backup = assert_same_second_db_backup_collision(
+            self,
+            lambda env_extra: self.run_revoke("203.0.113.5", env_extra=env_extra),
+            lambda env_extra: self.run_revoke("198.51.100.2", env_extra=env_extra),
+        )
         first_rows = query_blocklist_rows(first_backup)
         self.assertNotEqual(first_rows["203.0.113.5"]["revoked_at"], "")
         self.assertEqual(first_rows["198.51.100.2"]["revoked_at"], "")

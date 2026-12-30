@@ -65,23 +65,6 @@ _blocklist_db_exec() {
   } | sqlite3 -noheader -batch "$db_file"
 }
 
-# Initialize the blocklist table in <db_file> (intended for one-time import).
-blocklist_db_init_schema() {
-  local db_file="${1:-}"
-  if [[ -z "$db_file" ]]; then
-    echo "Error: db_file is required" >&2
-    return 1
-  fi
-  _blocklist_db_exec "$db_file" <<'SQL'
-CREATE TABLE blocklist (
-  ip TEXT PRIMARY KEY,
-  created_at TEXT NOT NULL DEFAULT '',
-  first_log_line TEXT NOT NULL DEFAULT '',
-  revoked_at TEXT NOT NULL DEFAULT ''
-);
-SQL
-}
-
 # Verify that <db_file> exists as a readable regular file without creating it.
 blocklist_db_require_exists() {
   local db_file="${1:-}"
@@ -94,75 +77,6 @@ blocklist_db_require_exists() {
     return 1
   fi
   return 0
-}
-
-# INSERT OR IGNORE every row of <rows_file> in one transaction, then print the
-# result of <count_sql>. Rows are "<ip>\t<first_log_line>" when <created_at> is
-# set, and bare IPs (imported entries, no metadata) when it is empty.
-# <action> (import|insert) only words the error messages.
-_blocklist_db_insert_rows() {
-  local db_file="$1" rows_file="$2" created_at="$3" count_sql="$4" action="$5"
-
-  local sql_file
-  sql_file=$(mktemp) || {
-    echo "Error: Failed to create temporary SQL file" >&2
-    return 1
-  }
-
-  local escaped_ts entry ip log_line escaped_ip escaped_line
-  escaped_ts=$(_blocklist_db_sql_escape "$created_at")
-
-  {
-    printf 'BEGIN IMMEDIATE;\n'
-    while IFS= read -r entry || [[ -n "$entry" ]]; do
-      [[ -z "$entry" ]] && continue
-      ip="$entry"
-      log_line=""
-      if [[ -n "$created_at" ]]; then
-        ip="${entry%%$'\t'*}"
-        log_line="${entry#*$'\t'}"
-      fi
-      if ! validate_ipv4 "$ip"; then
-        echo "Error: Refusing to $action invalid IPv4 address: $ip" >&2
-        rm -f "$sql_file"
-        return 1
-      fi
-      escaped_ip=$(_blocklist_db_sql_escape "$ip")
-      escaped_line=$(_blocklist_db_sql_escape "$log_line")
-      printf "INSERT OR IGNORE INTO blocklist (ip, created_at, first_log_line, revoked_at) VALUES ('%s', '%s', '%s', '');\n" \
-        "$escaped_ip" "$escaped_ts" "$escaped_line"
-    done <"$rows_file"
-    printf 'COMMIT;\n'
-    printf '%s\n' "$count_sql"
-  } >"$sql_file" || {
-    rm -f "$sql_file"
-    echo "Error: Failed to prepare $action SQL" >&2
-    return 1
-  }
-
-  local count rc=0
-  count=$(_blocklist_db_exec "$db_file" <"$sql_file") || rc=$?
-  rm -f "$sql_file"
-  [[ "$rc" -eq 0 ]] || return 1
-  printf '%s\n' "$count"
-}
-
-# Insert unique valid IPv4 addresses from <valid_ips_file> with unknown metadata
-# (empty created_at, first_log_line, revoked_at) in a single transaction.
-# Prints the resulting row count to stdout.
-blocklist_db_import_valid_ips() {
-  local db_file="${1:-}"
-  local valid_ips_file="${2:-}"
-  if [[ -z "$db_file" || -z "$valid_ips_file" ]]; then
-    echo "Error: db_file and valid_ips_file are required" >&2
-    return 1
-  fi
-
-  _blocklist_db_insert_rows "$db_file" "$valid_ips_file" "" \
-    'SELECT COUNT(*) FROM blocklist;' import || {
-    echo "Error: Failed to import IPs into $db_file" >&2
-    return 1
-  }
 }
 
 # Remove any temporary staging files and SQLite sidecars registered by an
@@ -226,7 +140,7 @@ blocklist_db_import_file() {
 
   local valid_count=0 unique_valid_count=0 malformed_count=0
   local line escaped
-  declare -A seen_ips=()
+  local -A seen_ips=()
   {
     printf 'BEGIN IMMEDIATE;\n'
     printf 'CREATE TABLE blocklist (\n'
@@ -299,11 +213,51 @@ blocklist_db_insert_entries() {
   fi
   blocklist_db_require_exists "$db_file" || return 1
 
-  _blocklist_db_insert_rows "$db_file" "$entries_file" "$created_at" \
-    'SELECT total_changes();' insert || {
-    echo "Error: Failed to insert entries into $db_file" >&2
+  local sql_file
+  sql_file=$(mktemp) || {
+    echo "Error: Failed to create temporary SQL file" >&2
     return 1
   }
+
+  local escaped_ts entry ip log_line escaped_ip escaped_line
+  escaped_ts=$(_blocklist_db_sql_escape "$created_at")
+
+  {
+    printf 'BEGIN IMMEDIATE;\n'
+    while IFS= read -r entry || [[ -n "$entry" ]]; do
+      [[ -z "$entry" ]] && continue
+      ip="${entry%%$'\t'*}"
+      if [[ "$entry" == *$'\t'* ]]; then
+        log_line="${entry#*$'\t'}"
+      else
+        log_line=""
+      fi
+      if ! validate_ipv4 "$ip"; then
+        echo "Error: Refusing to insert invalid IPv4 address: $ip" >&2
+        rm -f "$sql_file"
+        return 1
+      fi
+      escaped_ip=$(_blocklist_db_sql_escape "$ip")
+      escaped_line=$(_blocklist_db_sql_escape "$log_line")
+      printf "INSERT OR IGNORE INTO blocklist (ip, created_at, first_log_line, revoked_at) VALUES ('%s', '%s', '%s', '');\n" \
+        "$escaped_ip" "$escaped_ts" "$escaped_line"
+    done <"$entries_file"
+    printf 'COMMIT;\n'
+    printf 'SELECT total_changes();\n'
+  } >"$sql_file" || {
+    rm -f "$sql_file"
+    echo "Error: Failed to prepare insert SQL" >&2
+    return 1
+  }
+
+  local count rc=0
+  count=$(_blocklist_db_exec "$db_file" <"$sql_file") || rc=$?
+  rm -f "$sql_file"
+  if [[ "$rc" -ne 0 ]]; then
+    echo "Error: Failed to insert entries into $db_file" >&2
+    return 1
+  fi
+  printf '%s\n' "$count"
 }
 
 # List active (non-revoked) Client IPs from <db_file>, one per line.
@@ -344,37 +298,40 @@ blocklist_db_read_active() {
     return 1
   fi
 
-  local raw_file
-  raw_file=$(mktemp) || {
-    echo "Error: Failed to create temporary file" >&2
-    [[ -z "$log_fn" ]] || "$log_fn" "ERROR: Failed to create temporary file"
-    return 1
-  }
-
-  if ! blocklist_db_list_active "$db_file" >"$raw_file"; then
-    rm -f "$raw_file"
+  local fd query_pid line write_ok=true query_rc=0
+  local -a malformed_lines=()
+  exec {fd}< <(blocklist_db_list_active "$db_file") || {
+    echo "Error: Failed to read active IPs from $db_file" >&2
     [[ -z "$log_fn" ]] || "$log_fn" "ERROR: Failed to read active IPs from $db_file"
     return 1
-  fi
+  }
+  query_pid=$!
 
-  local line
-  local -a malformed_lines=()
   {
-    while IFS= read -r line || [[ -n "$line" ]]; do
+    while IFS= read -r -u "$fd" line || [[ -n "$line" ]]; do
       [[ -z "$line" ]] && continue
       if validate_ipv4 "$line"; then
-        printf '%s\n' "$line"
+        if ! printf '%s\n' "$line"; then
+          write_ok=false
+          break
+        fi
       else
         malformed_lines+=("$line")
       fi
-    done <"$raw_file"
-  } >"$valid_ips_file" || {
-    rm -f "$raw_file"
+    done
+  } >"$valid_ips_file" || write_ok=false
+  exec {fd}<&-
+  wait "$query_pid" || query_rc=$?
+
+  if ! $write_ok; then
     echo "Error: Failed to write valid IPs file: $valid_ips_file" >&2
     [[ -z "$log_fn" ]] || "$log_fn" "ERROR: Failed to write valid IPs file: $valid_ips_file"
     return 1
-  }
-  rm -f "$raw_file"
+  fi
+  if [[ "$query_rc" -ne 0 ]]; then
+    [[ -z "$log_fn" ]] || "$log_fn" "ERROR: Failed to read active IPs from $db_file"
+    return 1
+  fi
 
   local count=${#malformed_lines[@]}
   if ((count > 0)); then

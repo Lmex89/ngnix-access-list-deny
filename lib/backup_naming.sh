@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # lib/backup_naming.sh — Single authority for backup naming, writing, and selection.
-# Sourced by ngnix.sh and rollback_access_list.sh; logs_reader_access_list.sh and
-# revoke_ip.sh source it for publish_backup (used by lib/blocklist_db.sh).
+# Sourced by ngnix.sh and rollback_access_list.sh.
 # Depends on lib/env.sh (log_status, used by _backup_error and
 # snapshot_and_write_access_list): the caller must source it too.
 # snapshot_and_write_access_list also calls put_access_list (lib/npm_client.sh).
