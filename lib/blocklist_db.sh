@@ -165,6 +165,126 @@ blocklist_db_import_valid_ips() {
   }
 }
 
+# Remove any temporary staging files and SQLite sidecars registered by an
+# active blocklist_db_import_file call. Safe to call repeatedly or when idle.
+blocklist_db_import_cleanup() {
+  if [[ -n "${_BLOCKLIST_DB_IMPORT_TEMP_FILES+x}" ]]; then
+    rm -f "${_BLOCKLIST_DB_IMPORT_TEMP_FILES[@]}"
+    unset _BLOCKLIST_DB_IMPORT_TEMP_FILES
+  fi
+}
+
+# Atomically import Client IPs from <source_file> into a new SQLite database
+# at <db_file> (one-time import).
+# Refuses to overwrite an existing database or read a missing/unreadable file.
+# Single-pass parse: skips blank lines silently, validates each line once with
+# validate_ipv4, warns to stderr for malformed lines (escaping CR as \r),
+# deduplicates valid IPs, creates the schema and inserts rows with empty
+# metadata in one transaction, verifies counts, and publishes via no-clobber
+# hard link.
+# Prints "<valid_count> <unique_valid_count> <malformed_count> <imported_count>"
+# to stdout. Callers handling INT/TERM should invoke blocklist_db_import_cleanup
+# from their EXIT trap and avoid running this inside a command substitution.
+# Never calls exit.
+blocklist_db_import_file() {
+  local db_file="${1:-}"
+  local source_file="${2:-}"
+  if [[ -z "$db_file" || -z "$source_file" ]]; then
+    echo "Error: db_file and source_file are required" >&2
+    return 1
+  fi
+  if ! command -v sqlite3 >/dev/null 2>&1; then
+    echo "Error: Missing required command: sqlite3" >&2
+    return 1
+  fi
+  if [[ -e "$db_file" ]]; then
+    echo "Error: Blocklist database already exists at $db_file; refusing to overwrite." >&2
+    return 1
+  fi
+  if [[ ! -f "$source_file" || ! -r "$source_file" ]]; then
+    echo "Error: Source blocklist file not found or unreadable: $source_file" >&2
+    return 1
+  fi
+
+  local tmp_db tmp_sql
+  tmp_db=$(mktemp "$db_file.import.XXXXXX") || {
+    echo "Error: Failed to create temporary database file" >&2
+    return 1
+  }
+  _BLOCKLIST_DB_IMPORT_TEMP_FILES=(
+    "$tmp_db"
+    "$tmp_db-journal"
+    "$tmp_db-wal"
+    "$tmp_db-shm"
+  )
+  tmp_sql=$(mktemp) || {
+    blocklist_db_import_cleanup
+    echo "Error: Failed to create temporary SQL file" >&2
+    return 1
+  }
+  _BLOCKLIST_DB_IMPORT_TEMP_FILES+=("$tmp_sql")
+
+  local valid_count=0 unique_valid_count=0 malformed_count=0
+  local line escaped
+  declare -A seen_ips=()
+  {
+    printf 'BEGIN IMMEDIATE;\n'
+    printf 'CREATE TABLE blocklist (\n'
+    printf '  ip TEXT PRIMARY KEY,\n'
+    printf "  created_at TEXT NOT NULL DEFAULT '',\n"
+    printf "  first_log_line TEXT NOT NULL DEFAULT '',\n"
+    printf "  revoked_at TEXT NOT NULL DEFAULT ''\n"
+    printf ');\n'
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      [[ -z "$line" ]] && continue
+      if validate_ipv4 "$line"; then
+        valid_count=$((valid_count + 1))
+        if [[ -z "${seen_ips[$line]+x}" ]]; then
+          seen_ips["$line"]=1
+          unique_valid_count=$((unique_valid_count + 1))
+          # validate_ipv4 guarantees digits and dots only (no quotes to escape).
+          printf "INSERT OR IGNORE INTO blocklist (ip, created_at, first_log_line, revoked_at) VALUES ('%s', '', '', '');\n" \
+            "$line"
+        fi
+      else
+        malformed_count=$((malformed_count + 1))
+        escaped="${line//$'\r'/\\r}"
+        echo "WARNING: Rejecting malformed line in $source_file: '$escaped'" >&2
+      fi
+    done <"$source_file"
+    printf 'COMMIT;\n'
+    printf 'SELECT COUNT(*) FROM blocklist;\n'
+  } >"$tmp_sql" || {
+    blocklist_db_import_cleanup
+    echo "Error: Failed to prepare import SQL" >&2
+    return 1
+  }
+
+  local imported_count rc=0
+  imported_count=$(_blocklist_db_exec "$tmp_db" <"$tmp_sql") || rc=$?
+  if [[ "$rc" -ne 0 ]]; then
+    blocklist_db_import_cleanup
+    echo "Error: Failed to import IPs into $db_file" >&2
+    return 1
+  fi
+
+  if [[ "$imported_count" != "$unique_valid_count" ]]; then
+    blocklist_db_import_cleanup
+    echo "Error: Imported row count ($imported_count) does not match unique valid IP count ($unique_valid_count)" >&2
+    return 1
+  fi
+
+  # Atomic no-clobber publish on the same filesystem.
+  if ! ln -T "$tmp_db" "$db_file"; then
+    blocklist_db_import_cleanup
+    echo "Error: Failed to publish database to $db_file (it may have been created concurrently)" >&2
+    return 1
+  fi
+  blocklist_db_import_cleanup
+
+  printf '%d %d %d %d\n' "$valid_count" "$unique_valid_count" "$malformed_count" "$imported_count"
+}
+
 # Insert new Client IPs with UTC creation time and first matching log line.
 # Existing entries (active or revoked) are preserved via INSERT OR IGNORE.
 # Input file format: "<ip>\t<first_log_line>" (one per line).
