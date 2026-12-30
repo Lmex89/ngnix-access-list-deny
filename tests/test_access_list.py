@@ -755,9 +755,7 @@ class AccessListUpdateTest(FailurePathsMixin, unittest.TestCase):
 
     def test_apply_and_dry_run_work_without_legacy_blocklist_modules(self):
         for legacy in ("blocklist.sh", "ipv4_validator.sh"):
-            legacy_path = self.directory / "lib" / legacy
-            if legacy_path.exists():
-                legacy_path.unlink()
+            self.assertFalse((self.directory / "lib" / legacy).exists())
         seed_blocklist_db(self.directory / "blocklist.db", ["198.51.100.1", "garbage", "10.0.0.2\r"])
 
         preview = subprocess.run(
@@ -1435,9 +1433,9 @@ class ScrapeTest(unittest.TestCase):
             self.assertIn(f"Skipping malformed IP: {bad_ip}", result.stderr)
         self.assertNotIn("value too great for base", result.stderr)
 
-    def test_scrape_works_without_legacy_backup_or_ipv4_modules(self):
+    def test_scrape_works_without_backup_naming_or_retired_ipv4_module(self):
         (self.directory / "lib" / "backup_naming.sh").unlink()
-        (self.directory / "lib" / "ipv4_validator.sh").unlink()
+        self.assertFalse((self.directory / "lib" / "ipv4_validator.sh").exists())
         fixture = self.directory / "fixture.log"
         fixture.write_text("[Client 203.0.113.5] denied\n")
 
@@ -2100,7 +2098,7 @@ class MainPipelineTest(unittest.TestCase):
             }
             setup_sandbox(directory, REPO_ROOT / "bin" / "main.sh", SCRIPT)
             for legacy in ("blocklist.sh", "ipv4_validator.sh"):
-                (directory / "lib" / legacy).unlink()
+                self.assertFalse((directory / "lib" / legacy).exists())
             (directory / "bin" / "logs_reader_access_list.sh").write_text(
                 "#!/usr/bin/env bash\nexit 0\n"
             )
@@ -2138,9 +2136,6 @@ def run_bash(script, *modules, strict=True, input=None):
         ["bash", "-c", f"{mode}\n{sources}\n{script}"],
         input=input, capture_output=True, text=True, timeout=10,
     )
-
-
-BLOCKLIST_MODULES = ("ipv4_validator.sh", "blocklist.sh")
 
 
 class BackupNamingTest(unittest.TestCase):
@@ -2479,123 +2474,6 @@ echo "missing_put=$?"
         self.assertEqual(list(self.dir.glob("*.json")), [])
 
 
-class BlocklistReadTest(unittest.TestCase):
-    """lib/blocklist.sh read_blocklist contract, driven directly through bash."""
-
-    def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        self.dir = Path(self.temp.name)
-
-    def test_read_blocklist_separates_valid_and_malformed_without_globals_or_warnings(self):
-        blocklist = self.dir / "client_ips.txt"
-        valid_out = self.dir / "valid.txt"
-        malformed_out = self.dir / "malformed.txt"
-        raw = b"198.51.100.1\n\n10.0.0.1\r\n\r\n   \ngarbage\n203.0.113.9"
-        blocklist.write_bytes(raw)
-
-        result = run_bash(
-            f"""read_blocklist '{blocklist}' '{valid_out}' '{malformed_out}'
-printf 'has_global=%s\n' "${{MALFORMED_LINES+yes}}"
-""", *BLOCKLIST_MODULES,
-        )
-        self.assertEqual(result.returncode, 0, msg=result.stderr)
-        self.assertEqual(result.stderr, "")
-        self.assertEqual(result.stdout.strip(), "has_global=")
-        self.assertEqual(valid_out.read_bytes(), b"198.51.100.1\n203.0.113.9\n")
-        self.assertEqual(malformed_out.read_bytes(), b"10.0.0.1\r\n\r\n   \ngarbage\n")
-        self.assertEqual(blocklist.read_bytes(), raw)
-
-    def test_read_blocklist_returns_error_on_invalid_paths_and_args(self):
-        blocklist = self.dir / "client_ips.txt"
-        blocklist.write_text("198.51.100.1\n")
-        missing = self.dir / "missing.txt"
-        valid_out = self.dir / "valid.txt"
-        malformed_out = self.dir / "malformed.txt"
-        missing_dir_out = self.dir / "no-such-dir" / "out.txt"
-
-        result = run_bash(
-            f"""read_blocklist '' '{valid_out}' '{malformed_out}'
-echo "empty_arg=$?"
-read_blocklist '{missing}' '{valid_out}' '{malformed_out}'
-echo "missing=$?"
-read_blocklist '{self.dir}' '{valid_out}' '{malformed_out}'
-echo "dir=$?"
-read_blocklist '{blocklist}' '{missing_dir_out}' '{malformed_out}'
-echo "bad_valid_out=$?"
-read_blocklist '{blocklist}' '{valid_out}' '{missing_dir_out}'
-echo "bad_malformed_out=$?"
-""", *BLOCKLIST_MODULES, strict=False,
-        )
-        self.assertEqual(
-            result.stdout.strip().splitlines(),
-            ["empty_arg=1", "missing=1", "dir=1", "bad_valid_out=1", "bad_malformed_out=1"],
-            msg=result.stderr,
-        )
-
-    def test_read_blocklist_returns_error_on_unreadable_file(self):
-        if os.geteuid() == 0:
-            self.skipTest("chmod 0200 does not block reads as root")
-        blocklist = self.dir / "client_ips.txt"
-        blocklist.write_text("198.51.100.1\n")
-        blocklist.chmod(0o200)
-        self.addCleanup(lambda: blocklist.chmod(0o644) if blocklist.exists() else None)
-        valid_out = self.dir / "valid.txt"
-        malformed_out = self.dir / "malformed.txt"
-
-        result = run_bash(
-            f"read_blocklist '{blocklist}' '{valid_out}' '{malformed_out}'", *BLOCKLIST_MODULES, strict=False,
-        )
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("Failed to read blocklist", result.stderr)
-
-    def test_read_blocklist_preserves_binary_malformed_line_bytes(self):
-        blocklist = self.dir / "client_ips.txt"
-        valid_out = self.dir / "valid.txt"
-        malformed_out = self.dir / "malformed.txt"
-        raw = b"198.51.100.1\ngarbage\n\xff\r\n203.0.113.7\n"
-        blocklist.write_bytes(raw)
-
-        result = run_bash(
-            f"read_blocklist '{blocklist}' '{valid_out}' '{malformed_out}'", *BLOCKLIST_MODULES,
-        )
-        self.assertEqual(result.returncode, 0, msg=result.stderr)
-        self.assertEqual(valid_out.read_bytes(), b"198.51.100.1\n203.0.113.7\n")
-        self.assertEqual(malformed_out.read_bytes(), b"garbage\n\xff\r\n")
-        self.assertEqual(blocklist.read_bytes(), raw)
-
-
-class Ipv4ValidatorTest(unittest.TestCase):
-    """lib/ipv4_validator.sh validates IPv4 strings only and performs no file I/O."""
-
-    def test_validate_ipv4_checks_address_syntax_and_octet_range(self):
-        result = run_bash(
-            """for addr in 0.0.0.0 198.51.100.1 255.255.255.255; do
-  validate_ipv4 "$addr" || { echo "expected valid: $addr" >&2; exit 1; }
-done
-for bad in '' 'not-an-ip' '1.2.3' '256.0.0.1' $'198.51.100.1\\r' ' 198.51.100.1 '; do
-  if validate_ipv4 "$bad"; then echo "expected invalid: $bad" >&2; exit 1; fi
-done
-""",
-            "ipv4_validator.sh",
-        )
-        self.assertEqual(result.returncode, 0, msg=result.stderr)
-
-    def test_validate_ipv4_rejects_leading_zero_octets_without_bash_errors(self):
-        result = run_bash(
-            """for addr in 0.0.0.0 10.0.0.1; do
-  validate_ipv4 "$addr" || { echo "expected valid: $addr" >&2; exit 1; }
-done
-for bad in 08.09.1.1 008.1.1.1 010.1.1.1; do
-  if validate_ipv4 "$bad"; then echo "expected invalid: $bad" >&2; exit 1; fi
-done
-""",
-            "ipv4_validator.sh",
-        )
-        self.assertEqual(result.returncode, 0, msg=result.stderr)
-        self.assertEqual(result.stderr, "")
-
-
 class IpExtractorTest(unittest.TestCase):
     """lib/ip_extractor.sh extracts and validates Client IPs from log lines on stdin."""
 
@@ -2744,8 +2622,8 @@ class BlocklistImportTest(unittest.TestCase):
         self.assertIn("Imported rows: 3", result.stdout)
 
     def test_import_works_without_legacy_blocklist_or_ipv4_modules(self):
-        (self.directory / "lib" / "blocklist.sh").unlink()
-        (self.directory / "lib" / "ipv4_validator.sh").unlink()
+        self.assertFalse((self.directory / "lib" / "blocklist.sh").exists())
+        self.assertFalse((self.directory / "lib" / "ipv4_validator.sh").exists())
         source = self.directory / "client_ips.txt"
         source.write_text("198.51.100.2\n203.0.113.5\n198.51.100.2\nnot-an-ip\n")
 
@@ -2995,9 +2873,9 @@ class RevokeIpTest(unittest.TestCase):
                 self.assertNotIn("Reminder", result.stdout)
                 self.assertFalse(self.backup_dir.exists())
 
-    def test_revoke_works_without_legacy_backup_or_ipv4_modules(self):
+    def test_revoke_works_without_backup_naming_or_retired_ipv4_module(self):
         (self.directory / "lib" / "backup_naming.sh").unlink()
-        (self.directory / "lib" / "ipv4_validator.sh").unlink()
+        self.assertFalse((self.directory / "lib" / "ipv4_validator.sh").exists())
         seed_blocklist_db(self.db_path, ["203.0.113.5"])
 
         result = self.run_revoke("203.0.113.5")
