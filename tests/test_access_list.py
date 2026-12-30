@@ -2608,6 +2608,73 @@ class BlocklistImportTest(unittest.TestCase):
         self.assertIn("Unique valid IPs: 3", result.stdout)
         self.assertIn("Imported rows: 3", result.stdout)
 
+    def test_import_works_without_legacy_blocklist_or_ipv4_modules(self):
+        (self.directory / "lib" / "blocklist.sh").unlink()
+        (self.directory / "lib" / "ipv4_validator.sh").unlink()
+        source = self.directory / "client_ips.txt"
+        source.write_text("198.51.100.2\n203.0.113.5\n198.51.100.2\nnot-an-ip\n")
+
+        result = self.run_import()
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertEqual(set(query_blocklist_rows(self.db_path).keys()), {"198.51.100.2", "203.0.113.5"})
+        self.assertEqual(result.stdout.splitlines(), [
+            "Valid lines: 3",
+            "Unique valid IPs: 2",
+            "Malformed lines: 1",
+            "Imported rows: 2",
+            f"Database created: {self.db_path}",
+        ])
+
+    def test_import_rejects_leading_zero_ipv4_without_octal_error(self):
+        source = self.directory / "client_ips.txt"
+        source.write_text("08.09.1.1\n008.1.1.1\n010.1.1.1\n0.0.0.0\n10.0.0.1\n")
+
+        result = self.run_import()
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertEqual(set(query_blocklist_rows(self.db_path).keys()), {"0.0.0.0", "10.0.0.1"})
+        for bad_ip in ("08.09.1.1", "008.1.1.1", "010.1.1.1"):
+            self.assertIn(f"Rejecting malformed line in {source}: '{bad_ip}'", result.stderr)
+        self.assertNotIn("value too great for base", result.stderr)
+        self.assertIn("Valid lines: 2", result.stdout)
+        self.assertIn("Malformed lines: 3", result.stdout)
+        self.assertIn("Imported rows: 2", result.stdout)
+
+    def test_import_handles_raw_binary_malformed_line_without_modifying_source(self):
+        source = self.directory / "client_ips.txt"
+        raw = b"198.51.100.1\ngarbage\n\xff\r\n203.0.113.7\n"
+        source.write_bytes(raw)
+
+        result = subprocess.run(
+            ["bash", str(self.directory / "bin" / "import_blocklist.sh")],
+            capture_output=True, text=False, timeout=10,
+            env={**os.environ},
+        )
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertEqual(source.read_bytes(), raw)
+        self.assertEqual(set(query_blocklist_rows(self.db_path).keys()), {"198.51.100.1", "203.0.113.7"})
+        self.assertIn(b"garbage", result.stderr)
+        self.assertIn(b"\xff\\r", result.stderr)
+        self.assertIn(b"Malformed lines: 2", result.stdout)
+        self.assertIn(b"Imported rows: 2", result.stdout)
+
+    def test_import_rejects_unreadable_source_and_directory_source(self):
+        src_dir = self.directory / "source_dir"
+        src_dir.mkdir()
+        dir_result = self.run_import(str(src_dir))
+        self.assertNotEqual(dir_result.returncode, 0)
+        self.assertIn("not found or unreadable", dir_result.stderr)
+        self.assertEqual(list(self.directory.glob("blocklist.db*")), [])
+
+        if os.geteuid() != 0:
+            unreadable = self.directory / "unreadable.txt"
+            unreadable.write_text("198.51.100.1\n")
+            unreadable.chmod(0o200)
+            self.addCleanup(lambda: unreadable.chmod(0o600))
+            result = self.run_import(str(unreadable))
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("not found or unreadable", result.stderr)
+            self.assertEqual(list(self.directory.glob("blocklist.db*")), [])
+
     def test_import_refuses_when_database_already_exists(self):
         source = self.directory / "client_ips.txt"
         source.write_text("198.51.100.2\n")
