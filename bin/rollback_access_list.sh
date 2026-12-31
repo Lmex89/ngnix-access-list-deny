@@ -39,13 +39,8 @@ main() {
   # shellcheck disable=SC2154 # ACCESS_LIST_ID is exported by init_env from .env
   BACKUP_FILE=$(resolve_rollback_backup "$STATE_DIR" "$ACCESS_LIST_ID" "${1:-}") || exit 1
 
-  if ! jq empty "$BACKUP_FILE" >/dev/null 2>&1; then
-    echo "Backup file is not valid JSON: $BACKUP_FILE" >&2
-    log_status "ERROR: Rollback backup file is not valid JSON: $BACKUP_FILE"
-    exit 1
-  fi
-
-  require_valid_access_list "Failed to build restore payload from $BACKUP_FILE" "$BACKUP_FILE" || exit 1
+  local payload
+  payload=$(plan_rollback_restore "$BACKUP_FILE") || exit 1
 
   # --- Authenticate, fetch, and validate live access list (for safety backup) ---
   local tmp_dir
@@ -61,27 +56,11 @@ main() {
   local current
   current=$(cat "$current_file")
 
-  # --- Build restore payload ---
-  # ORDERING DECISION: Rollback preserves the backup's client order (no deny-first
-  # sort), but still dedupes by directive|address via the shared payload builder.
-  # This is documented behavior — an operator choice: rollback means "put back
-  # what was there" (with duplicates cleaned up), not "re-apply the Apply
-  # pipeline's deny-first sort".
-  local BACKUP_CONTENT
-  BACKUP_CONTENT=$(cat "$BACKUP_FILE")
-
-  local PAYLOAD
-  PAYLOAD=$(build_restore_payload "$BACKUP_CONTENT" true) || {
-    echo "ERROR: Failed to build restore payload from $BACKUP_FILE" >&2
-    log_status "ERROR: Failed to build restore payload from $BACKUP_FILE"
-    exit 1
-  }
-
   # --- Save safety backup, then apply rollback ---
   local response_file="$tmp_dir/rollback_response.json"
   local safety_backup_file
   safety_backup_file=$(commit_access_list_rollback \
-    "$STATE_DIR" "$ACCESS_LIST_ID" "$current" "$PAYLOAD" "$response_file") || exit 1
+    "$STATE_DIR" "$ACCESS_LIST_ID" "$current" "$payload" "$response_file") || exit 1
 
   # The restore is already applied: a display failure must not fail the run.
   jq . "$response_file" || {

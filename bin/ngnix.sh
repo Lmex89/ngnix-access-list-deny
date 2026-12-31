@@ -57,85 +57,26 @@ main() {
   local current_file="$tmp_dir/current_access_list.json"
   # shellcheck disable=SC2154 # ACCESS_LIST_ID is exported by init_env from .env
   fetch_live_access_list "$ACCESS_LIST_ID" "$current_file" || exit 1
-  local current
-  current=$(cat "$current_file")
-
-  # --- Extract currently denied IPs ---
-  local CURRENT_DENY_IPS_JSON
-  CURRENT_DENY_IPS_JSON=$(jq -c '
-    (.clients // [])
-    | map(select(.directive == "deny") | .address)
-  ' "$current_file") || {
-    echo "ERROR: Failed to extract current deny IPs from API response" >&2
-    echo "DEBUG: API Response: $(echo "$current" | head -c 500)" >&2
-    log_status "ERROR: Failed to extract current deny IPs from API response"
-    exit 1
-  }
-
-  # Validate that CURRENT_DENY_IPS_JSON is valid JSON
-  if ! jq empty <<<"$CURRENT_DENY_IPS_JSON" >/dev/null 2>&1; then
-    echo "ERROR: Extracted deny IPs are not valid JSON" >&2
-    echo "DEBUG: CURRENT_DENY_IPS_JSON=$CURRENT_DENY_IPS_JSON" >&2
-    log_status "ERROR: Extracted deny IPs are not valid JSON"
-    exit 1
-  fi
 
   # --- Read active entries from blocklist.db and validate at the trust boundary ---
-  local deny_rules_file="$tmp_dir/deny_rules_file"
+  # Malformed lines are rejected loudly and never deleted (ADR-0001).
   local valid_ips_file="$tmp_dir/valid_ips_file"
-  local current_deny_file="$tmp_dir/current_deny_file"
-  printf '%s\n' "$CURRENT_DENY_IPS_JSON" >"$current_deny_file" || {
-    echo "ERROR: Failed to write temporary deny IP file" >&2
-    log_status "ERROR: Failed to write temporary deny IP file"
-    exit 1
-  }
-
-  # Read and validate each active Blocklist entry through the Blocklist module;
-  # malformed lines are rejected loudly and never deleted (ADR-0001).
   blocklist_db_read_active "$DB_FILE" "$valid_ips_file" log_status >/dev/null || exit 1
 
-  # Build deny rules from validated IPs, excluding already-existing denies.
-  # Pass existing denies via --slurpfile, not --argjson, to avoid the 128 KiB arg limit.
-  jq -Rsc --slurpfile existing "$current_deny_file" '
-    split("\n")
-    | map(select(length > 0))
-    | . - $existing[0]
-    | map({directive:"deny", address:.})
-  ' "$valid_ips_file" >"$deny_rules_file" 2>&1 || {
-    local jq_error
-    jq_error=$(cat "$deny_rules_file")
-    echo "ERROR: Failed to process deny rules from $DB_FILE" >&2
-    echo "DEBUG: CURRENT_DENY_IPS_JSON=$CURRENT_DENY_IPS_JSON" >&2
-    echo "DEBUG: jq error: $jq_error" >&2
-    log_status "ERROR: Failed to process deny rules from $DB_FILE: $jq_error"
-    exit 1
-  }
-
-  local DENY_RULES
-  DENY_RULES=$(cat "$deny_rules_file")
-
-  local NEW_DENY_COUNT
-  NEW_DENY_COUNT=$(jq 'length' <<<"$DENY_RULES") || {
-    echo "ERROR: Failed to count new deny rules" >&2
-    log_status "ERROR: Failed to count new deny rules"
-    exit 1
-  }
-
-  # --- Build payload through the single payload module ---
-  local PAYLOAD
-  PAYLOAD=$(build_access_list_payload "$current" "$DENY_RULES" false true) || {
+  # --- Plan the Apply through the single payload module ---
+  local payload_file="$tmp_dir/payload.json" new_ips_file="$tmp_dir/new_ips"
+  local plan_differs
+  plan_differs=$(plan_access_list_apply "$current_file" "$valid_ips_file" "$payload_file" "$new_ips_file") || {
     echo "ERROR: Failed to build access list payload" >&2
     log_status "ERROR: Failed to build access list payload"
     exit 1
   }
-
-  # --- The payload module answers whether the plan differs from live ---
-  local plan_differs
-  plan_differs=$(payload_differs_from_live "$current" "$PAYLOAD") || {
-    echo "ERROR: Failed to compare planned payload with live access list" >&2
-    log_status "ERROR: Failed to compare planned payload with live access list"
-    exit 1
-  }
+  local current payload
+  current=$(cat "$current_file")
+  payload=$(cat "$payload_file")
+  local -a new_ips
+  mapfile -t new_ips <"$new_ips_file"
+  local new_deny_count=${#new_ips[@]}
 
   # --- No-op: plan equals live state, nothing unfinished; no Backup, no PUT ---
   if ! $dry_run && [[ "$plan_differs" != "true" ]] && ! access_list_apply_pending "$STATE_DIR" "$ACCESS_LIST_ID"; then
@@ -152,27 +93,27 @@ main() {
     if access_list_apply_pending "$STATE_DIR" "$ACCESS_LIST_ID"; then
       echo "Unfinished update pending: the next Apply will re-send it" >&2
     fi
-    echo "New deny rules to add: $NEW_DENY_COUNT" >&2
-    if [[ "$NEW_DENY_COUNT" -gt 0 ]]; then
+    echo "New deny rules to add: $new_deny_count" >&2
+    if [[ "$new_deny_count" -gt 0 ]]; then
       echo "" >&2
       echo "IPs:" >&2
-      jq -r '.[].address' <<<"$DENY_RULES" | sed 's/^/  /' >&2
+      sed 's/^/  /' "$new_ips_file" >&2
     fi
     echo "=== END DRY RUN ===" >&2
-    jq . <<<"$PAYLOAD"
-    log_status "DRY-RUN: access list would change ($plan_differs); $NEW_DENY_COUNT new deny rule(s) would be added"
+    jq . "$payload_file"
+    log_status "DRY-RUN: access list would change ($plan_differs); $new_deny_count new deny rule(s) would be added"
     exit 0
   fi
 
   # --- Snapshot current state, then apply update ---
-  backup_file=$(commit_access_list_apply "$STATE_DIR" "$ACCESS_LIST_ID" "$current" "$PAYLOAD") || exit 1
+  backup_file=$(commit_access_list_apply "$STATE_DIR" "$ACCESS_LIST_ID" "$current" "$payload") || exit 1
 
-  if [[ "$NEW_DENY_COUNT" -eq 0 ]]; then
+  if [[ "$new_deny_count" -eq 0 ]]; then
     log_status "INFO: No IPs were updated in access list $ACCESS_LIST_ID"
     echo "No IPs were updated in access list $ACCESS_LIST_ID"
   else
-    log_status "INFO: Updated $NEW_DENY_COUNT IP(s) in access list $ACCESS_LIST_ID"
-    echo "Updated $NEW_DENY_COUNT IP(s) in access list $ACCESS_LIST_ID"
+    log_status "INFO: Updated $new_deny_count IP(s) in access list $ACCESS_LIST_ID"
+    echo "Updated $new_deny_count IP(s) in access list $ACCESS_LIST_ID"
   fi
 
   echo "Backup saved to $backup_file"
