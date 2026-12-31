@@ -378,6 +378,7 @@ resolve_rollback_backup() {
 # Save a tagged pre-Rollback safety Backup, PUT the restore payload without
 # touching the pending marker, write the proxy response JSON to
 # <out_response_file>, and print the saved safety Backup path to stdout.
+# A failed response write after a successful PUT only warns.
 # Usage: commit_access_list_rollback <state_dir> <access_list_id>
 #          <current_json> <payload_json> <out_response_file>
 commit_access_list_rollback() {
@@ -396,9 +397,8 @@ commit_access_list_rollback() {
   _npm_put_access_list "$payload_json" "restore" "$access_list_id" || return 1
 
   printf '%s\n' "$_NPM_BODY" >"$out_response_file" || {
-    echo "ERROR: Failed to write restore response to $out_response_file" >&2
-    log_status "ERROR: Failed to write restore response to $out_response_file"
-    return 1
+    echo "WARNING: Restore was applied but its response could not be saved to $out_response_file" >&2
+    log_status "WARNING: Restore was applied but its response could not be saved to $out_response_file"
   }
 
   printf '%s\n' "$safety_backup_file"

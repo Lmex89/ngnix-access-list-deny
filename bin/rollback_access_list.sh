@@ -83,7 +83,11 @@ main() {
   safety_backup_file=$(commit_access_list_rollback \
     "$STATE_DIR" "$ACCESS_LIST_ID" "$CURRENT" "$PAYLOAD" "$response_file") || exit 1
 
-  jq . "$response_file"
+  # The restore is already applied: a display failure must not fail the run.
+  jq . "$response_file" || {
+    echo "WARNING: Restore was applied but its response could not be displayed" >&2
+    log_status "WARNING: Restore was applied but its response could not be displayed"
+  }
 
   log_status "INFO: Restored access list $ACCESS_LIST_ID from $BACKUP_FILE"
   echo "Restored access list from $BACKUP_FILE"

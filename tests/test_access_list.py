@@ -112,6 +112,11 @@ def make_npm_handler(state):
                 self.respond_status(state.put_status, {"error": "boom"})
                 return
             state.updates.append(body)
+            if state.put_raw_body is not None:
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(state.put_raw_body)
+                return
             self.respond(body)
 
     return Handler
@@ -123,6 +128,7 @@ def start_mock_npm(test_case):
     test_case.get_status = 200
     test_case.put_status = 200
     test_case.put_saves_on_error = False
+    test_case.put_raw_body = None
     test_case.delay = 0
     server = ThreadingHTTPServer(("127.0.0.1", 0), make_npm_handler(test_case))
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -1564,6 +1570,32 @@ class RollbackTest(FailurePathsMixin, unittest.TestCase):
         self.assertEqual(len(safety), 1)
         self.assertIn(f"Restored access list from {backup_file}", trailing)
         self.assertIn(f"Current state backup saved to {safety[0]}", trailing)
+
+    def assert_restore_succeeds_with_warning(self, result, warning):
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertEqual(len(self.updates), 1)
+        self.assertIn(warning, result.stderr)
+        self.assertIn(warning, self.status_log_text())
+        safety = list((self.directory / "access_list_backups").glob("access_list_2_before_rollback_*.json"))
+        self.assertEqual(len(safety), 1)
+        self.assertIn(f"Current state backup saved to {safety[0]}", result.stdout)
+
+    def test_non_json_put_response_warns_and_succeeds(self):
+        self.put_raw_body = b"<html>ok</html>"
+        self.assert_restore_succeeds_with_warning(
+            self.run_script(), "Restore was applied but its response could not be displayed"
+        )
+
+    def test_response_file_write_failure_warns_and_succeeds(self):
+        # A directory where the response file goes makes the redirect fail.
+        result = self._run_with_fake_cmd("mktemp", (
+            'if [[ "$1" == "-d" ]]; then\n'
+            '  local d; d=$(command mktemp -d) && mkdir "$d/rollback_response.json" && echo "$d"\n'
+            '  return\nfi\ncommand mktemp "$@"'
+        ))
+        self.assert_restore_succeeds_with_warning(
+            result, "Restore was applied but its response could not be saved"
+        )
 
 
 def make_fixed_backup_date_bin(directory, fixed_ts="20261230_120000"):
