@@ -29,10 +29,11 @@ Preconditions:
 - **Normal Apply.** Run `"$HARNESS" run --run-dir "$RUN_DIR" --evidence apply/apply.json -- ngnix.sh`. Exit code `0`; stdout reports `Updated <N> IP(s) in access list 2` and `Backup saved to ...`.
 - **Confirm live state & backups.** Run `"$HARNESS" inspect --run-dir "$RUN_DIR" --output apply/apply-state.json`. Verify `mock.update_count` is `1`, `mock.current.items[].password` is `""`, `mock.current.clients` places every `deny` before `allow all`, `access_list_backups` contains a non-tagged Apply backup `access_list_2_YYYYMMDD_HHMMSS.json`, and `pending_markers` is `[]`.
 - **No-op Apply.** Re-run `"$HARNESS" run --run-dir "$RUN_DIR" --evidence apply/noop.json -- ngnix.sh`. Exit code `0`; stdout prints `No changes: access list 2 already matches the plan`. `inspect` confirms `mock.update_count` is still `1` and no new backup was added.
-- **Retry marker on save-before-error.** Add a new IP (e.g., via fixture Scrape), run `"$HARNESS" config --run-dir "$RUN_DIR" --put-status 500 --put-saves-on-error true`, then run `ngnix.sh`. It exits non-zero and `inspect` shows `.apply_pending_2` in `pending_markers`. Restore `--put-status 200` and re-run `ngnix.sh`; exit code `0`, `mock.update_count` increments, and `pending_markers` returns to `[]`.
+- **Retry marker on save-before-error.** Add a new IP (e.g., via fixture Scrape), run `"$HARNESS" config --run-dir "$RUN_DIR" --put-status 500 --put-saves-on-error true`, then run `ngnix.sh`. It exits non-zero and `inspect` shows `.apply_pending_2` in `pending_markers`. Restore `--put-status 200` and re-run `ngnix.sh`; exit code `0`, stdout prints `No IPs were updated in access list 2` (the mock already saved the rules), `mock.update_count` increments, and `pending_markers` returns to `[]`.
 
 ## Gotchas
 
+- Only `--dry-run`, `--help`, and `-h` are recognized. Any other argument (e.g., the typo `--dryrun`) performs a **live Apply**.
 - The canonical script name is `bin/ngnix.sh` (intentionally spelled `ngnix`).
 - `--dry-run` is **not** side-effect free: it authenticates, `GET`s the live Access List, writes a `*_dry_run_*.json` backup, and appends to `pipeline_status.log`.
 - Normal Apply no longer prints the full JSON payload to stdout; inspect `mock.current` or the evidence from `--dry-run`.

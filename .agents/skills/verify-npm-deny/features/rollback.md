@@ -26,13 +26,13 @@ Preconditions:
 
 - **Default rollback.** Run `"$HARNESS" run --run-dir "$RUN_DIR" --evidence rollback/default.json -- rollback_access_list.sh`. Exit code `0`; stdout prints the restored JSON, `Restored access list from ...` naming the newest non-tagged Apply backup (not `*_dry_run_*`), and `Current state backup saved to ...before_rollback...`.
 - **Confirm safety snapshot & mock state.** Run `"$HARNESS" inspect --run-dir "$RUN_DIR" --output rollback/default-state.json`. Verify `access_list_backups` contains a new `access_list_2_before_rollback_*.json` file, `mock.current.items[].password` is `""`, `allow all` is present, and `blocklist_db.rows` is unchanged.
-- **Explicit backup with non-sorted order.** Write `$RUN_DIR/scratch/custom_backup.json` with `allow all` **before** a `deny` rule, then run `"$HARNESS" run --run-dir "$RUN_DIR" --evidence rollback/explicit.json -- rollback_access_list.sh "$RUN_DIR/scratch/custom_backup.json"`. Exit code `0`; `inspect` confirms `mock.current.clients` keeps `allow all` before the `deny` rule (order preserved, not deny-first sorted).
-- **Confirm Apply re-adds active DB IP.** Run `"$HARNESS" run --run-dir "$RUN_DIR" --evidence rollback/reapply.json -- ngnix.sh --dry-run`. Exit code `0`; stderr reports `Access list would change: true` because `blocklist.db` still marks the rolled-back IP active.
+- **Explicit backup with non-sorted order.** Write `$RUN_DIR/scratch/custom_backup.json` with `name`, boolean `satisfy_any` and `pass_auth`, `items`, and `clients` holding `allow all` **before** two identical `deny` rules for an IP not in `blocklist.db`, then run `"$HARNESS" run --run-dir "$RUN_DIR" --evidence rollback/explicit.json -- rollback_access_list.sh "$RUN_DIR/scratch/custom_backup.json"`. Exit code `0`; `inspect` confirms `mock.current.clients` keeps `allow all` first (not deny-first sorted) and holds the duplicate `deny` once.
+- **Confirm Apply re-adds active DB IP.** Run `"$HARNESS" run --run-dir "$RUN_DIR" --evidence rollback/reapply.json -- ngnix.sh --dry-run`. Exit code `0`; stderr lists the rolled-back IP under `IPs:` because `blocklist.db` still marks it active (`would change: true` alone can come from reordering).
 
 ## Gotchas
 
 - Rollback has no `--dry-run` flag.
 - Rollback does **not** touch `blocklist.db`; use `revoke_ip.sh` plus NPM UI deletion to permanently unblock an IP.
-- If no non-tagged Apply backup exists, default rollback fails with exit `1` (`No backup files found for access list ...`) even if `*_dry_run_*` or `*_before_rollback_*` files exist.
+- If no non-tagged Apply backup exists, default rollback fails with exit `1` (`No backup files found for access list ...`, or `Backup directory not found: ...` before any backup was ever written; the latter also blocks an explicit outside path) even if `*_dry_run_*` or `*_before_rollback_*` files exist.
 - Older backups may place `allow all` before `deny` rules; Rollback preserves that order deliberately.
 - Files matching `access_list_<id>_*` that don't fit any known naming pattern emit a warning on stderr and are ignored by default selection.
