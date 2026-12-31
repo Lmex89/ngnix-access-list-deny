@@ -79,8 +79,9 @@ lines look like `[Client 203.0.113.9] denied`.
   `lib/blocklist_db.sh`) → build payload → compare with live → stop if equal
   and no pending marker → JSON backup → `PUT`. The marker `.apply_pending_<id>` exists from
   just before the `PUT` until it succeeds, forcing a re-send (NPM saves rules before reloading
-  nginx). Normal runs no longer print the full JSON (Dry Run still does). Payload rebuilds
-  `items` with blanked passwords, preserves/readds `allow all`,
+  nginx). Normal runs no longer print the full JSON (Dry Run still does). Planning is one call,
+  `plan_access_list_apply` (live JSON and active-IP files in; payload, new IPs and
+  differs-from-live out): it rebuilds `items` with blanked passwords, preserves/readds `allow all`,
   dedupes clients by `directive|address`, and orders denies before allows. Read
   `lib/payload_builder.sh` before changing this; dropping these behaviors can lock users out
   or wipe basic-auth users.
@@ -94,10 +95,10 @@ lines look like `[Client 203.0.113.9] denied`.
   Refuses to run if `blocklist.db` already exists, reports malformed lines, verifies counts,
   and cleans up partial temp DBs on failure/interrupt.
 - Rollback: resolves explicit path/filename or defaults to the newest Apply backup
-  (`*_dry_run_*` backups and `*_before_rollback_*` safety snapshots are excluded unless passed explicitly), validates
-  JSON, saves current state as a safety snapshot, then `PUT`s with password blanking,
-  allow-all preservation, dedupe, and the backup's original client order (no deny-first
-  sort). No dry-run.
+  (`*_dry_run_*` backups and `*_before_rollback_*` safety snapshots are excluded unless passed explicitly), plans
+  the restore with `plan_rollback_restore` (validates JSON and shape; password blanking,
+  allow-all preservation, dedupe, the backup's original client order, no deny-first
+  sort), saves current state as a safety snapshot, then `PUT`s. No dry-run.
 - Shared modules in `lib/`: `env.sh` (strict `.env` loader/validation, `resolve_paths`, `log_status`; no
   PATH pinning), `npm_client.sh` (unified Access List remote-state module: PATH pin for cron,
   curl timeouts `NPM_CONNECT_TIMEOUT`/`NPM_MAX_TIME` default 10s/30s, auth, shape-validated
@@ -111,7 +112,10 @@ lines look like `[Client 203.0.113.9] denied`.
   `blocklist_db_import_file`, revocation, and self-contained 30-copy online backups;
   publishes its own `blocklist.db` copies; backup cleanup warnings call `log_status` from
   `lib/env.sh` when defined), `ip_extractor.sh` (`extract_client_ip_lines`, used by Scrape;
-  depends on `validate_ipv4` from `lib/blocklist_db.sh`), `payload_builder.sh`.
+  depends on `validate_ipv4` from `lib/blocklist_db.sh`), `payload_builder.sh` (pure,
+  in-process owner of the canonical Access List shape check `require_valid_access_list`,
+  Apply/Dry Run planning `plan_access_list_apply` and Rollback planning
+  `plan_rollback_restore`; `_`-prefixed helpers are private).
 - `_npm_api_request` resets private `_NPM_HTTP_CODE`/`_NPM_BODY` each call and logs curl
   failures; callers must propagate failures (`|| return 1` / `|| exit 1`), never rely on
   `set -e` inside `$(…)`.
