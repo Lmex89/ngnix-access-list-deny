@@ -58,8 +58,8 @@ main() {
   trap "rm -rf '$tmp_dir'" EXIT
   local current_file="$tmp_dir/current_access_list.json"
   fetch_live_access_list "$ACCESS_LIST_ID" "$current_file" || exit 1
-  local CURRENT
-  CURRENT=$(cat "$current_file")
+  local current
+  current=$(cat "$current_file")
 
   # --- Build restore payload ---
   # ORDERING DECISION: Rollback preserves the backup's client order (no deny-first
@@ -81,7 +81,7 @@ main() {
   local response_file="$tmp_dir/rollback_response.json"
   local safety_backup_file
   safety_backup_file=$(commit_access_list_rollback \
-    "$STATE_DIR" "$ACCESS_LIST_ID" "$CURRENT" "$PAYLOAD" "$response_file") || exit 1
+    "$STATE_DIR" "$ACCESS_LIST_ID" "$current" "$PAYLOAD" "$response_file") || exit 1
 
   # The restore is already applied: a display failure must not fail the run.
   jq . "$response_file" || {

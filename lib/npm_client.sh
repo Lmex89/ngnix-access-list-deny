@@ -26,6 +26,12 @@ export PATH="/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
 # Never trust a token inherited from the environment.
 _NPM_TOKEN=""
 
+# Report one message on stderr and in the status log.
+_npm_report() {
+  echo "$1" >&2
+  log_status "$1"
+}
+
 # Perform an API request. Updates private _NPM_HTTP_CODE and _NPM_BODY; both
 # are reset on every call so a failed request can never expose a prior response.
 # Returns 1 (and logs) when curl itself fails.
@@ -54,8 +60,7 @@ _npm_api_request() {
   # The status code is the last output line, so no response file is needed.
   local response
   response=$(printf '%s' "$data" | curl "${curl_args[@]}") || {
-    echo "ERROR: curl request failed: $method $url" >&2
-    log_status "ERROR: curl request failed: $method $url"
+    _npm_report "ERROR: curl request failed: $method $url"
     return 1
   }
 
@@ -70,21 +75,18 @@ _npm_authenticate() {
     '{"identity": $id, "secret": $secret}')
 
   _npm_api_request POST "$NPM_URL/tokens" "$login_data" || {
-    echo "ERROR: Failed to obtain authentication token from $NPM_URL" >&2
-    log_status "ERROR: Failed to obtain authentication token from $NPM_URL"
+    _npm_report "ERROR: Failed to obtain authentication token from $NPM_URL"
     return 1
   }
   if [[ "$_NPM_HTTP_CODE" -ne 200 ]]; then
-    echo "ERROR: Authentication failed (HTTP $_NPM_HTTP_CODE)" >&2
-    log_status "ERROR: Authentication failed (HTTP $_NPM_HTTP_CODE)"
+    _npm_report "ERROR: Authentication failed (HTTP $_NPM_HTTP_CODE)"
     return 1
   fi
 
   _NPM_TOKEN=$(printf '%s\n' "$_NPM_BODY" | jq -r '.token')
   if [[ -z "$_NPM_TOKEN" || "$_NPM_TOKEN" == "null" ]]; then
     _NPM_TOKEN=""
-    echo "ERROR: Invalid token received from API" >&2
-    log_status "ERROR: Invalid token received from API"
+    _npm_report "ERROR: Invalid token received from API"
     return 1
   fi
 }
@@ -95,17 +97,15 @@ _npm_put_access_list() {
   local payload="$1" action="$2" access_list_id="${3:-}"
 
   if [[ -z "$access_list_id" ]]; then
-    echo "ERROR: Failed to $action access list: access_list_id is required" >&2
-    log_status "ERROR: Failed to $action access list: access_list_id is required"
+    _npm_report "ERROR: Failed to $action access list: access_list_id is required"
     return 1
   fi
 
   _npm_api_request PUT "$NPM_URL/nginx/access-lists/$access_list_id" "$payload" || return 1
 
   if [[ "$_NPM_HTTP_CODE" -ne 200 ]]; then
-    echo "ERROR: Failed to $action access list (HTTP $_NPM_HTTP_CODE)" >&2
+    _npm_report "ERROR: Failed to $action access list (HTTP $_NPM_HTTP_CODE)"
     echo "Response: $_NPM_BODY" >&2
-    log_status "ERROR: Failed to $action access list (HTTP $_NPM_HTTP_CODE)"
     return 1
   fi
 }
@@ -172,8 +172,7 @@ _publish_backup() {
     seq=$((seq + 1))
   done
   rm -f "$tmp_file" || {
-    echo "WARNING: Failed to remove temporary backup file $tmp_file" >&2
-    log_status "WARNING: Failed to remove temporary backup file $tmp_file"
+    _npm_report "WARNING: Failed to remove temporary backup file $tmp_file"
   }
   printf '%s\n' "$candidate"
 }
@@ -185,18 +184,15 @@ _write_access_list_backup() {
   local state_dir="${1:-}" access_list_id="${2:-}" json_content="${3:-}" kind="${4:-apply}"
   local backup_dir backup_name
   backup_dir=$(_access_list_backup_dir "$state_dir") || {
-    echo "ERROR: Failed to write backup: state_dir is required" >&2
-    log_status "ERROR: Failed to write backup: state_dir is required"
+    _npm_report "ERROR: Failed to write backup: state_dir is required"
     return 1
   }
   backup_name=$(_backup_name "$access_list_id" "$kind") || {
-    echo "ERROR: Failed to write backup: cannot build its name" >&2
-    log_status "ERROR: Failed to write backup: cannot build its name"
+    _npm_report "ERROR: Failed to write backup: cannot build its name"
     return 1
   }
   if ! mkdir -p "$backup_dir"; then
-    echo "ERROR: Failed to create backup directory $backup_dir" >&2
-    log_status "ERROR: Failed to create backup directory $backup_dir"
+    _npm_report "ERROR: Failed to create backup directory $backup_dir"
     return 1
   fi
   # Fill a temp file first, then publish it, so a partial backup is never visible.
@@ -207,8 +203,7 @@ _write_access_list_backup() {
     || ! chmod "=rw" "$tmp_file" \
     || ! backup_file=$(_publish_backup "$tmp_file" "$backup_dir" "$backup_name"); then
     [[ -z "$tmp_file" ]] || rm -f "$tmp_file"
-    echo "ERROR: Failed to write backup $backup_dir/$backup_name" >&2
-    log_status "ERROR: Failed to write backup $backup_dir/$backup_name"
+    _npm_report "ERROR: Failed to write backup $backup_dir/$backup_name"
     return 1
   fi
   printf '%s\n' "$backup_file"
@@ -267,13 +262,11 @@ _select_newest_apply_backup() {
 fetch_live_access_list() {
   local access_list_id="${1:-}" out_file="${2:-}"
   if [[ -z "$access_list_id" ]]; then
-    echo "ERROR: Failed to fetch access list: access_list_id is required" >&2
-    log_status "ERROR: Failed to fetch access list: access_list_id is required"
+    _npm_report "ERROR: Failed to fetch access list: access_list_id is required"
     return 1
   fi
   if [[ -z "$out_file" ]]; then
-    echo "ERROR: Failed to fetch access list: out_file is required" >&2
-    log_status "ERROR: Failed to fetch access list: out_file is required"
+    _npm_report "ERROR: Failed to fetch access list: out_file is required"
     return 1
   fi
 
@@ -284,14 +277,12 @@ fetch_live_access_list() {
   _npm_api_request GET "$NPM_URL/nginx/access-lists/$access_list_id?expand=clients,items" || return 1
 
   if [[ "$_NPM_HTTP_CODE" -ne 200 ]]; then
-    echo "ERROR: Failed to fetch access list (HTTP $_NPM_HTTP_CODE)" >&2
-    log_status "ERROR: Failed to fetch access list (HTTP $_NPM_HTTP_CODE)"
+    _npm_report "ERROR: Failed to fetch access list (HTTP $_NPM_HTTP_CODE)"
     return 1
   fi
 
   printf '%s\n' "$_NPM_BODY" >"$out_file" || {
-    echo "ERROR: Failed to write fetched access list to $out_file" >&2
-    log_status "ERROR: Failed to write fetched access list to $out_file"
+    _npm_report "ERROR: Failed to write fetched access list to $out_file"
     return 1
   }
 
@@ -319,8 +310,7 @@ commit_access_list_apply() {
   local state_dir="${1:-}" access_list_id="${2:-}" current_json="${3:-}" payload_json="${4:-}"
   local marker backup_file
   marker=$(_access_list_marker_path "$state_dir" "$access_list_id") || {
-    echo "ERROR: Failed to commit apply: state_dir and access_list_id are required" >&2
-    log_status "ERROR: Failed to commit apply: state_dir and access_list_id are required"
+    _npm_report "ERROR: Failed to commit apply: state_dir and access_list_id are required"
     return 1
   }
   backup_file=$(_write_access_list_backup "$state_dir" "$access_list_id" "$current_json" "apply") || return 1
@@ -331,16 +321,14 @@ commit_access_list_apply() {
     log_status "INFO: Retrying unfinished update of access list $access_list_id"
   fi
   : >"$marker" || {
-    echo "ERROR: Failed to create marker $marker" >&2
-    log_status "ERROR: Failed to create marker $marker"
+    _npm_report "ERROR: Failed to create marker $marker"
     return 1
   }
 
   _npm_put_access_list "$payload_json" "update" "$access_list_id" || return 1
 
   rm -f "$marker" || {
-    echo "WARNING: Failed to remove marker $marker" >&2
-    log_status "WARNING: Failed to remove marker $marker"
+    _npm_report "WARNING: Failed to remove marker $marker"
   }
   printf '%s\n' "$backup_file"
 }
@@ -388,8 +376,7 @@ commit_access_list_rollback() {
   local state_dir="${1:-}" access_list_id="${2:-}" current_json="${3:-}"
   local payload_json="${4:-}" out_response_file="${5:-}"
   if [[ -z "$out_response_file" ]]; then
-    echo "ERROR: Failed to restore access list: out_response_file is required" >&2
-    log_status "ERROR: Failed to restore access list: out_response_file is required"
+    _npm_report "ERROR: Failed to restore access list: out_response_file is required"
     return 1
   fi
 
@@ -400,8 +387,7 @@ commit_access_list_rollback() {
   _npm_put_access_list "$payload_json" "restore" "$access_list_id" || return 1
 
   printf '%s\n' "$_NPM_BODY" >"$out_response_file" || {
-    echo "WARNING: Restore was applied but its response could not be saved to $out_response_file" >&2
-    log_status "WARNING: Restore was applied but its response could not be saved to $out_response_file"
+    _npm_report "WARNING: Restore was applied but its response could not be saved to $out_response_file"
   }
 
   printf '%s\n' "$safety_backup_file"
