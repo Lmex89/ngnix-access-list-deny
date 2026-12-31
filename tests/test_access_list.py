@@ -1339,6 +1339,126 @@ class RollbackTest(FailurePathsMixin, unittest.TestCase):
             {"directive": "allow", "address": "all"},
         ])
 
+    def test_access_list_id_is_matched_literally(self):
+        env_file = self.directory / ".env"
+        env_file.write_text(env_file.read_text().replace("ACCESS_LIST_ID=2", "ACCESS_LIST_ID=1.1"))
+        backup_dir = self.directory / "access_list_backups"
+        for f in backup_dir.iterdir():
+            f.unlink()
+        decoy = dict(self.backup_fixture, clients=[{"directive": "deny", "address": "198.51.100.99"}])
+        target = dict(self.backup_fixture, clients=[{"directive": "deny", "address": "198.51.100.11"}])
+        (backup_dir / "access_list_1x1_20260105_000000.json").write_text(json.dumps(decoy))
+        (backup_dir / "access_list_1.1_20260101_000000.json").write_text(json.dumps(target))
+
+        result = self.run_rollback()
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        addresses = {c["address"] for c in self.updates[0]["clients"]}
+        self.assertIn("198.51.100.11", addresses)
+        self.assertNotIn("198.51.100.99", addresses)
+
+    def test_other_access_lists_are_ignored_silently(self):
+        backup_dir = self.directory / "access_list_backups"
+        for f in backup_dir.iterdir():
+            f.unlink()
+        (backup_dir / "access_list_3_20260105_000000.json").write_text(json.dumps(self.backup_fixture))
+
+        result = self.run_rollback()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("No backup files found", result.stderr)
+        self.assertNotIn("Warning", result.stderr)
+
+    def test_same_second_safety_backups_leave_two_distinct_files(self):
+        backup_dir = self.directory / "access_list_backups"
+        fake_date_body = (
+            'if [[ "$1" == "+%Y%m%d_%H%M%S" ]]; then echo "20261227_120000"; return 0; fi\n'
+            'command date "$@"'
+        )
+        first_current = dict(self.current, clients=[{"directive": "deny", "address": "192.0.2.1"}])
+        second_current = dict(self.current, clients=[{"directive": "deny", "address": "192.0.2.2"}])
+
+        self.current = first_current
+        first = self._run_with_fake_cmd("date", fake_date_body)
+        self.assertEqual(first.returncode, 0, msg=first.stderr)
+
+        self.current = second_current
+        second = self._run_with_fake_cmd("date", fake_date_body)
+        self.assertEqual(second.returncode, 0, msg=second.stderr)
+
+        first_safety = backup_dir / "access_list_2_before_rollback_20261227_120000.json"
+        second_safety = backup_dir / "access_list_2_before_rollback_20261227_120000_1.json"
+        self.assertTrue(first_safety.is_file(), msg=list(backup_dir.iterdir()))
+        self.assertTrue(second_safety.is_file(), msg=list(backup_dir.iterdir()))
+        self.assertEqual(json.loads(first_safety.read_text()), first_current)
+        self.assertEqual(json.loads(second_safety.read_text()), second_current)
+
+    def test_select_newest_handles_same_second_suffix_and_ignores_suffixed_safety(self):
+        backup_dir = self.directory / "access_list_backups"
+        for f in backup_dir.iterdir():
+            f.unlink()
+        for name, ip in (
+            ("access_list_2_20261227_115959.json", "198.51.100.1"),
+            ("access_list_2_20261227_120000.json", "198.51.100.2"),
+            ("access_list_2_20261227_120000_1.json", "198.51.100.3"),
+            ("access_list_2_20261227_120000_2.json", "198.51.100.4"),
+            ("access_list_2_20261227_120000_10.json", "198.51.100.10"),
+            ("access_list_2_before_rollback_20261227_120001_1.json", "198.51.100.99"),
+        ):
+            data = dict(self.backup_fixture, clients=[{"directive": "deny", "address": ip}])
+            (backup_dir / name).write_text(json.dumps(data))
+
+        result = self.run_rollback()
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        addresses = {c["address"] for c in self.updates[0]["clients"]}
+        self.assertIn("198.51.100.10", addresses)
+        self.assertNotIn("198.51.100.99", addresses)
+        self.assertNotIn("Warning", result.stderr)
+
+    def test_select_newest_ignores_dry_run_backups_without_warning(self):
+        backup_dir = self.directory / "access_list_backups"
+        for f in backup_dir.iterdir():
+            f.unlink()
+        for name, ip in (
+            ("access_list_2_20261227_120000.json", "198.51.100.20"),
+            ("access_list_2_dry_run_20261227_120005.json", "198.51.100.50"),
+            ("access_list_2_dry_run_20261227_120005_1.json", "198.51.100.51"),
+        ):
+            data = dict(self.backup_fixture, clients=[{"directive": "deny", "address": ip}])
+            (backup_dir / name).write_text(json.dumps(data))
+
+        result = self.run_rollback()
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        addresses = {c["address"] for c in self.updates[0]["clients"]}
+        self.assertIn("198.51.100.20", addresses)
+        self.assertNotIn("198.51.100.50", addresses)
+        self.assertNotIn("198.51.100.51", addresses)
+        self.assertNotIn("Warning", result.stderr)
+
+    def test_only_dry_run_backups_gives_clear_error_without_warning(self):
+        backup_dir = self.directory / "access_list_backups"
+        for f in backup_dir.iterdir():
+            f.unlink()
+        (backup_dir / "access_list_2_dry_run_20261227_120005.json").write_text(
+            json.dumps(self.backup_fixture)
+        )
+
+        result = self.run_rollback()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("No backup files found", result.stderr)
+        self.assertNotIn("Warning", result.stderr)
+
+    def test_rollback_prints_formatted_proxy_response_json_and_messages(self):
+        backup_file = self.directory / "access_list_backups" / "access_list_2_20260101_120000.json"
+        result = self.run_rollback()
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        response, end_idx = json.JSONDecoder().raw_decode(result.stdout)
+        self.assertEqual(response, self.updates[0])
+        self.assertIn("\n  ", result.stdout[:end_idx])
+        trailing = result.stdout[end_idx:]
+        safety = list((self.directory / "access_list_backups").glob("access_list_2_before_rollback_*.json"))
+        self.assertEqual(len(safety), 1)
+        self.assertIn(f"Restored access list from {backup_file}", trailing)
+        self.assertIn(f"Current state backup saved to {safety[0]}", trailing)
+
 
 def make_fixed_backup_date_bin(directory, fixed_ts="20261230_120000"):
     """Put a fake `date` on a temp bin dir that pins UTC backup timestamps."""
