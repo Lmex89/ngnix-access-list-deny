@@ -1216,6 +1216,10 @@ class RollbackTest(FailurePathsMixin, unittest.TestCase):
                 self.assert_fails_loudly(result)
                 self.assertIn("not a valid Access List", result.stderr)
                 self.assertIn("not a valid Access List", self.status_log_text())
+                self.assertIn(f"ERROR: Failed to build restore payload from {backup_file}: ", result.stderr)
+                self.assertEqual(len(result.stderr.splitlines()), 1)
+                self.assertEqual(len(self.status_log_text().splitlines()), 1)
+                self.assertEqual(self.updates, [])
                 self.assertEqual(list(backup_dir.glob("access_list_2_before_rollback_*.json")), [])
 
     def test_rollback_rejects_unexpected_live_response_shape(self):
@@ -1386,9 +1390,13 @@ class RollbackTest(FailurePathsMixin, unittest.TestCase):
         bad = self.directory / "access_list_backups" / "access_list_2_20260102_000000.json"
         bad.write_text("{not json")
         result = self.run_rollback()
-        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.returncode, 1)
         self.assertEqual(self.updates, [])
-        self.assertIn("not valid JSON", self.status_log_text())
+        self.assertEqual(result.stderr, f"Backup file is not valid JSON: {bad}\n")
+        log_lines = self.status_log_text().splitlines()
+        self.assertEqual(len(log_lines), 1)
+        self.assertIn(f"ERROR: Rollback backup file is not valid JSON: {bad}", log_lines[0])
+        self.assertEqual(list(bad.parent.glob("access_list_2_before_rollback_*.json")), [])
 
     def test_custom_paths_resolve_backup_save_safety_snapshot_and_preserve_invariants(self):
         env = make_custom_paths(self.directory)
