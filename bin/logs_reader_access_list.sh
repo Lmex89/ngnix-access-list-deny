@@ -9,10 +9,8 @@ trap 'echo "ERROR: $(basename "$0") failed at line $LINENO" >&2' ERR
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 source "$REPO_ROOT/lib/env.sh"
-source "$REPO_ROOT/lib/backup_naming.sh"
-source "$REPO_ROOT/lib/ipv4_validator.sh"
-source "$REPO_ROOT/lib/ip_extractor.sh"
 source "$REPO_ROOT/lib/blocklist_db.sh"
+source "$REPO_ROOT/lib/ip_extractor.sh"
 
 # ---------------------------------------------------------------------------
 # Dependency checks

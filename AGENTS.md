@@ -74,9 +74,9 @@ lines look like `[Client 203.0.113.9] denied`.
   zero inserts). Zero matches
   is success (`grep` exit 1); only `grep` exit >1 is a failure. `FILTER_PATTERN` is embedded
   in single quotes inside `bash -c`, so it cannot contain a single quote.
-- Apply: auth `POST /tokens` → `GET access-lists/{id}?expand=clients,items` → read active
-  rows from `blocklist.db` via `blocklist_db_list_active`, validate through `read_blocklist`
-  (from `lib/blocklist.sh`) → build payload → compare with live → stop if equal
+- Apply: auth `POST /tokens` → `GET access-lists/{id}?expand=clients,items` → read and
+  validate active rows from `blocklist.db` via `blocklist_db_read_active` (from
+  `lib/blocklist_db.sh`) → build payload → compare with live → stop if equal
   and no pending marker → JSON backup → `PUT`. The marker `.apply_pending_<id>` exists from
   just before the `PUT` until it succeeds, forcing a re-send (NPM saves rules before reloading
   nginx). Normal runs no longer print the full JSON (Dry Run still does). Payload rebuilds
@@ -99,21 +99,22 @@ lines look like `[Client 203.0.113.9] denied`.
   allow-all preservation, dedupe, and the backup's original client order (no deny-first
   sort). No dry-run.
 - Shared modules in `lib/`: `env.sh` (strict `.env` loader/validation, `resolve_paths`, `log_status`; no
-  PATH pinning), `npm_client.sh` (PATH pin for cron, curl timeouts `NPM_CONNECT_TIMEOUT`/
-  `NPM_MAX_TIME` default 10s/30s, HTTP-only auth/GET/PUT; depends on `env.sh`),
-  `backup_naming.sh` (single backup naming, writing, selection, and shared
-  `snapshot_and_write_access_list` step; explicit `backup_dir`/`access_list_id` inputs;
-  depends on `env.sh`, and `snapshot_and_write_access_list` calls `put_access_list` from
-  `npm_client.sh`; `publish_backup` also publishes the database copies), `blocklist.sh`
-  (text Blocklist reads, validation, and Malformed Line reporting, used by Apply and import;
-  depends on `validate_ipv4` from `lib/ipv4_validator.sh`), `blocklist_db.sh` (single owner of
-  SQLite Blocklist paths, queries, escaping, busy timeout, revocation, and 30-copy online
-  backups; depends on `validate_ipv4` from `lib/ipv4_validator.sh`, and its backup functions
-  on `backup_naming.sh` and `env.sh`), `ip_extractor.sh`
-  (`extract_client_ip_lines`, used by Scrape; depends on
-  `validate_ipv4` from `lib/ipv4_validator.sh`), `payload_builder.sh`, `ipv4_validator.sh`.
-- `api_request` resets `HTTP_CODE`/`BODY` each call and logs curl failures; callers must
-  propagate failures (`|| return 1` / `|| exit 1`), never rely on `set -e` inside `$(…)`.
+  PATH pinning), `npm_client.sh` (unified Access List remote-state module: PATH pin for cron,
+  curl timeouts `NPM_CONNECT_TIMEOUT`/`NPM_MAX_TIME` default 10s/30s, auth, shape-validated
+  fetch, tagged atomic JSON backups, rollback snapshot resolution, and unfinished-Apply
+  pending-marker lifecycle via `fetch_live_access_list`, `access_list_apply_pending`,
+  `save_dry_run_backup`, `commit_access_list_apply`, `resolve_rollback_backup`, and
+  `commit_access_list_rollback`; depends on `env.sh` and `payload_builder.sh`),
+  `blocklist_db.sh` (single owner of SQLite Blocklist paths, queries,
+  escaping, busy timeout, IPv4 validation, validated active reads with Malformed Line
+  reporting via `blocklist_db_read_active`, atomic one-time import via
+  `blocklist_db_import_file`, revocation, and self-contained 30-copy online backups;
+  publishes its own `blocklist.db` copies; backup cleanup warnings call `log_status` from
+  `lib/env.sh` when defined), `ip_extractor.sh` (`extract_client_ip_lines`, used by Scrape;
+  depends on `validate_ipv4` from `lib/blocklist_db.sh`), `payload_builder.sh`.
+- `_npm_api_request` resets private `_NPM_HTTP_CODE`/`_NPM_BODY` each call and logs curl
+  failures; callers must propagate failures (`|| return 1` / `|| exit 1`), never rely on
+  `set -e` inside `$(…)`.
 - Scripts resolve `SCRIPT_DIR`/`REPO_ROOT` themselves, so cwd does not matter. Each loads
   `$CONFIG_DIR/.env` with `load_env_file` (not `source`): no shell expansion, and any non-blank,
   non-comment line not matching `KEY=VALUE` (including `export KEY=…`) aborts with
@@ -136,8 +137,8 @@ lines look like `[Client 203.0.113.9] denied`.
   `exit`.
 - `lib/npm_client.sh` pins `PATH` for Apply/Rollback; the reader does not.
 - Tests live in `tests/test_access_list.py` (Apply, Rollback, Scrape, config loader, main
-  pipeline, backup naming, shared failure paths, IP extraction, Blocklist reads, the IPv4
-  validator) and `tests/test_lint.py`.
+  pipeline, shared failure paths, IP extraction, one-time import, and revocation) and
+  `tests/test_lint.py`.
 
 ## Do not read or glob these
 
@@ -169,3 +170,16 @@ run `codegraph init` before exploring.
   (issue #50).
 - Issue tracker: GitHub Issues for `Lmex89/ngnix-access-list-deny` via `gh`; conventions in
   `docs/agents/issue-tracker.md`.
+
+<!-- CODEGRAPH_START -->
+## CodeGraph
+
+In repositories indexed by CodeGraph (a `.codegraph/` directory exists at the repo root), reach for it BEFORE grep/find or reading files when you need to understand or locate code:
+
+- **MCP tool** (when available): `codegraph_codegraph_explore` answers most code questions in one call — the relevant symbols' verbatim source plus the call paths between them, including dynamic-dispatch hops grep can't follow. Name a file or symbol in the query to read its current line-numbered source. If it's listed but deferred, load it by name via tool search.
+- **Shell** (always works): `codegraph explore "<symbol names or question>"` prints the same output.
+
+If there is no `.codegraph/` directory, skip CodeGraph entirely — indexing is the user's decision.
+
+OpenCode puts the MCP server's key in front of each tool's name, so it lists this tool as `codegraph_codegraph_explore` where other agents list `codegraph_explore`; if the server is registered under another key, that key replaces the first `codegraph_`.
+<!-- CODEGRAPH_END -->

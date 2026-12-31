@@ -8,7 +8,6 @@ trap 'echo "ERROR: $(basename "$0") failed at line $LINENO" >&2' ERR
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 source "$REPO_ROOT/lib/env.sh"
-source "$REPO_ROOT/lib/backup_naming.sh"
 source "$REPO_ROOT/lib/npm_client.sh"
 source "$REPO_ROOT/lib/payload_builder.sh"
 resolve_paths "$REPO_ROOT" || exit 1
@@ -17,7 +16,6 @@ init_env "$CONFIG_DIR" NPM_URL NPM_EMAIL NPM_PASSWORD ACCESS_LIST_ID
 # ---------------------------------------------------------------------------
 # Script-specific paths
 # ---------------------------------------------------------------------------
-BACKUP_DIR="$STATE_DIR/access_list_backups"
 STATUS_LOG="$LOG_DIR/pipeline_status.log"
 
 # ---------------------------------------------------------------------------
@@ -38,7 +36,8 @@ main() {
   fi
 
   local BACKUP_FILE
-  BACKUP_FILE=$(resolve_backup_file "$BACKUP_DIR" "$ACCESS_LIST_ID" "${1:-}") || exit 1
+  # shellcheck disable=SC2154 # ACCESS_LIST_ID is exported by init_env from .env
+  BACKUP_FILE=$(resolve_rollback_backup "$STATE_DIR" "$ACCESS_LIST_ID" "${1:-}") || exit 1
 
   if ! jq empty "$BACKUP_FILE" >/dev/null 2>&1; then
     echo "Backup file is not valid JSON: $BACKUP_FILE" >&2
@@ -48,15 +47,19 @@ main() {
 
   require_valid_access_list "Failed to build restore payload from $BACKUP_FILE" "$BACKUP_FILE" || exit 1
 
-  # --- Authenticate ---
-  authenticate
-
-  # --- Fetch current access list (for safety backup) ---
-  local CURRENT
-  CURRENT=$(fetch_access_list)
-
-  # --- Validate live access list shape before taking a safety backup or writing ---
-  require_valid_access_list "Invalid access list response from API" <<<"$CURRENT" || exit 1
+  # --- Authenticate, fetch, and validate live access list (for safety backup) ---
+  local tmp_dir
+  tmp_dir=$(mktemp -d) || {
+    echo "ERROR: Failed to create temporary file" >&2
+    log_status "ERROR: Failed to create temporary file"
+    exit 1
+  }
+  # shellcheck disable=SC2064
+  trap "rm -rf '$tmp_dir'" EXIT
+  local current_file="$tmp_dir/current_access_list.json"
+  fetch_live_access_list "$ACCESS_LIST_ID" "$current_file" || exit 1
+  local current
+  current=$(cat "$current_file")
 
   # --- Build restore payload ---
   # ORDERING DECISION: Rollback preserves the backup's client order (no deny-first
@@ -75,13 +78,16 @@ main() {
   }
 
   # --- Save safety backup, then apply rollback ---
-  local safety_suffix safety_backup_file=""
-  safety_suffix=$(safety_backup_suffix) || exit 1
-  snapshot_and_write_access_list \
-    "$BACKUP_DIR" "$ACCESS_LIST_ID" "$CURRENT" "$safety_suffix" "$PAYLOAD" "restore" \
-    safety_backup_file || exit 1
+  local response_file="$tmp_dir/rollback_response.json"
+  local safety_backup_file
+  safety_backup_file=$(commit_access_list_rollback \
+    "$STATE_DIR" "$ACCESS_LIST_ID" "$current" "$PAYLOAD" "$response_file") || exit 1
 
-  echo "$BODY" | jq .
+  # The restore is already applied: a display failure must not fail the run.
+  jq . "$response_file" || {
+    echo "WARNING: Restore was applied but its response could not be displayed" >&2
+    log_status "WARNING: Restore was applied but its response could not be displayed"
+  }
 
   log_status "INFO: Restored access list $ACCESS_LIST_ID from $BACKUP_FILE"
   echo "Restored access list from $BACKUP_FILE"

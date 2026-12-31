@@ -115,4 +115,4 @@ Always tear down after the last drive — and after any failed iteration:
 The local mock NPM server and fixture/stubbed-`docker` inputs prove the script contracts, not the live host environment. The following remain unverified until exercised against the real target:
 - Real Nginx Proxy Manager authentication, version-specific JSON fields, and nginx reload behavior after `PUT`.
 - Real Docker container inspection and `grep -hiE` behavior against the live proxy log format and permissions.
-- Real cron scheduling environment (`PATH`, permissions, filesystem hard-link support for `publish_backup`, and log rotation).
+- Real cron scheduling environment (`PATH`, permissions, filesystem hard-link support for `_publish_backup`, `_blocklist_db_publish_backup`, and import publication, and log rotation).
