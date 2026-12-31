@@ -155,3 +155,26 @@ payload_differs_from_live() {
       != ($payload.clients | map({directive, address}))
   '
 }
+
+# Plan an Apply (also used by Dry Run). Add-only: every validated active Client
+# IP not already denied live becomes a Deny Rule.
+# Takes files, so no list is ever a command-line argument. The live Access List
+# must already be validated (fetch_live_access_list does it).
+# Writes the PUT payload to <payload_out> and the newly denied Client IPs, one
+# per line, to <new_ips_out>. Echoes "true" if the plan differs from live
+# (see payload_differs_from_live), else "false".
+# Usage: plan_access_list_apply <live_json_file> <client_ips_file> <payload_out> <new_ips_out>
+plan_access_list_apply() {
+  local current new_denies payload
+  current=$(cat "$1") || return 1
+  new_denies=$(jq -Rsc --slurpfile live "$1" '
+    split("\n")
+    | map(select(length > 0))
+    | . - ($live[0].clients | map(select(.directive == "deny") | .address))
+    | map({directive: "deny", address: .})
+  ' "$2") || return 1
+  payload=$(build_access_list_payload "$current" "$new_denies" false true) || return 1
+  printf '%s\n' "$payload" >"$3" || return 1
+  printf '%s\n' "$new_denies" | jq -r '.[].address' >"$4" || return 1
+  payload_differs_from_live "$current" "$payload"
+}
