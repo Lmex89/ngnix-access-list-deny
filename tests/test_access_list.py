@@ -466,6 +466,24 @@ class AccessListUpdateTest(FailurePathsMixin, unittest.TestCase):
         self.assertIn("Access list would change: false", result.stderr)
         self.assert_backup_count(1)
 
+    def test_dry_run_lists_only_new_client_ips(self):
+        # 203.0.113.7 is already denied live, so it must not be listed or counted.
+        result = self.run_update("198.51.100.2\n203.0.113.7\n198.51.100.1\n", "--dry-run")
+        self.assertIn(
+            "New deny rules to add: 2\n\nIPs:\n  198.51.100.1\n  198.51.100.2\n"
+            "=== END DRY RUN ===",
+            result.stderr,
+        )
+        self.assertIn("2 new deny rule(s) would be added", self.status_log_text())
+
+    def test_repair_only_apply_reports_no_ips_updated(self):
+        # Zero new Deny Rules, but the missing Allow-all Rule still needs a PUT.
+        self.current["clients"] = [{"directive": "deny", "address": "203.0.113.7"}]
+        result = self.run_update("203.0.113.7\n")
+        self.assertEqual(len(self.updates), 1)
+        self.assertIn("No IPs were updated in access list 2", result.stdout)
+        self.assertIn("No IPs were updated in access list 2", self.status_log_text())
+
     def test_apply_then_dry_run_then_rollback_restores_pre_apply_state(self):
         # Issue #44: Dry Run backups must not shadow the pre-Apply restore point.
         shutil.copy(ROLLBACK_SCRIPT, self.directory / "bin" / ROLLBACK_SCRIPT.name)
