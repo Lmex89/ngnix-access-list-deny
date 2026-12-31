@@ -9,7 +9,6 @@
 #   NPM_URL, NPM_EMAIL, NPM_PASSWORD  - from .env
 #   STATUS_LOG   - optional; log_status (lib/env.sh) is a no-op when unset
 #   NPM_CONNECT_TIMEOUT / NPM_MAX_TIME - optional curl timeouts (default 10 / 30)
-# Temporary compatibility shim: put_access_list (sets BODY; removed in #80).
 #
 # Failure convention: functions print to stderr, write a status record and
 # `return 1`; callers run under `set -e` (or add `|| exit 1`).
@@ -406,15 +405,4 @@ commit_access_list_rollback() {
   }
 
   printf '%s\n' "$safety_backup_file"
-}
-
-# Temporary compatibility shim for lib/backup_naming.sh and Rollback's $BODY
-# read; removed once #78 and #79 finish migrating callers.
-# Usage: put_access_list <payload_json> <action_description> [access_list_id]
-put_access_list() {
-  local payload="$1" action="$2" access_list_id="${3:-${ACCESS_LIST_ID:-}}"
-  BODY=""
-  _npm_put_access_list "$payload" "$action" "$access_list_id" || return 1
-  # shellcheck disable=SC2034
-  BODY="$_NPM_BODY"
 }
