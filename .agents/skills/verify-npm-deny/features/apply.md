@@ -33,7 +33,7 @@ Preconditions:
 
 ## Gotchas
 
-- Only `--dry-run`, `--help`, and `-h` are recognized. Any other argument (e.g., the typo `--dryrun`) performs a **live Apply**.
+- Only `--dry-run`, `--help`, and `-h` are recognized. Any other argument (e.g., the typo `--dryrun`) prints usage and exits `1` without calling NPM.
 - The canonical script name is `bin/ngnix.sh` (intentionally spelled `ngnix`).
 - `--dry-run` is **not** side-effect free: it authenticates, `GET`s the live Access List, writes a `*_dry_run_*.json` backup, and appends to `pipeline_status.log`.
 - Normal Apply no longer prints the full JSON payload to stdout; inspect `mock.current` or the evidence from `--dry-run`.
