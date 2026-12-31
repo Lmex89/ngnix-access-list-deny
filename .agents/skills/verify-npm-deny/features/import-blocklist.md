@@ -36,5 +36,6 @@ Preconditions:
 
 - `import_blocklist.sh` is the only script that creates `blocklist.db`; running it without `STATE_DIR` set would try to write the repo root's `blocklist.db`. Always invoke through `npm_verify.py run`.
 - Default source file is `$REPO_ROOT/client_ips.txt`, not `$STATE_DIR/client_ips.txt`. Pass an explicit file under `$RUN_DIR/scratch/` so tests stay deterministic.
-- Imported rows have empty `created_at` and `first_log_line`, and `import_blocklist.sh` does **not** create a `blocklist_backups/` copy (the first Scrape after import creates it).
+- Imported rows have empty `created_at` and `first_log_line`, and `import_blocklist.sh` does **not** create a `blocklist_backups/` copy (the first Scrape or Revoke after import creates it).
+- A source with no valid IPs still exits `0` and creates an empty `blocklist.db`, which then blocks a later import.
 - Missing or unreadable source file fails with exit `1` and leaves no partial `blocklist.db` or `.import.*` temp files.

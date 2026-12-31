@@ -26,13 +26,22 @@ STATUS_LOG="$LOG_DIR/pipeline_status.log"
 main() {
   local dry_run=false
   local backup_file
-  if [[ "${1:-}" == "--dry-run" ]]; then
-    dry_run=true
-  elif [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
-    echo "Usage: $(basename "$0") [--dry-run]"
-    echo "  --dry-run   Show planned deny rules without applying them."
-    exit 0
-  fi
+  local usage
+  usage="Usage: $(basename "$0") [--dry-run]
+  --dry-run   Show planned deny rules without applying them."
+  # Anything unrecognised must abort: falling through would be a live Apply.
+  case "$#:${1:-}" in
+    0:) ;;
+    1:--dry-run) dry_run=true ;;
+    1:--help | 1:-h)
+      echo "$usage"
+      exit 0
+      ;;
+    *)
+      echo "$usage" >&2
+      exit 1
+      ;;
+  esac
 
   # --- Create temp dir cleaned up on exit ---
   local tmp_dir

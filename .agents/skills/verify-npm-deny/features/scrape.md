@@ -31,7 +31,7 @@ Preconditions:
   Run `"$HARNESS" run --run-dir "$RUN_DIR" --evidence scrape/fixture.json -- logs_reader_access_list.sh "$RUN_DIR/scratch/fixture.log"`. Exit code `0`; stdout lists `198.51.100.20` and `203.0.113.9` (not `999.1.2.3`).
 - **Confirm DB & backup.** Run `"$HARNESS" inspect --run-dir "$RUN_DIR" --output scrape/fixture-state.json`. Verify `blocklist_db.rows` contains both IPs with non-empty UTC `created_at`, `first_log_line` matching the first line (`GET /wp-login.php` for `198.51.100.20`), `logs_txt_exists` is `false` (fixture mode never touches `logs.txt`), and `blocklist_backups` contains at least one `blocklist_*.db` copy.
 - **Zero-match scrape.** Create an empty/non-matching file `$RUN_DIR/scratch/empty.log` and run `"$HARNESS" run --run-dir "$RUN_DIR" --evidence scrape/empty.json -- logs_reader_access_list.sh "$RUN_DIR/scratch/empty.log"`. Exit code `0`; stderr contains `No valid client IPs found.`
-- **Docker mode (stubbed boundary).** Create executable `$RUN_DIR/scratch/bin/docker` that prints `true` for `container inspect` and emits matching `[Client 198.51.100.30] bot` lines for `exec`, then run:
+- **Docker mode (stubbed boundary).** Run `mkdir -p "$RUN_DIR/scratch/bin"` and create an executable `$RUN_DIR/scratch/bin/docker` that prints `true` for `container inspect` and emits matching `[Client 198.51.100.30] bot` lines for `exec`, then run:
   ```bash
   "$HARNESS" run --run-dir "$RUN_DIR" --env "PATH=$RUN_DIR/scratch/bin:$PATH" --evidence scrape/docker.json -- logs_reader_access_list.sh
   ```

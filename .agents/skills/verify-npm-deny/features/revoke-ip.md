@@ -32,4 +32,4 @@ Preconditions:
 - `revoke_ip.sh` never calls the NPM API — it does **not** remove an already-applied Deny Rule from NPM. Permanent Unblock always requires deleting that rule manually in the NPM UI.
 - Rows are never deleted from `blocklist.db`; `revoked_at` is the only signal distinguishing revoked from active.
 - If the DB backup fails after the SQL `UPDATE`, `revoke_ip.sh` exits `1` even though the revocation **is** committed; stderr notes this and the next Scrape or rerun retries the backup.
-- `revoke_ip.sh` does not read `.env` (no NPM/Docker vars required), only `STATE_DIR` and `LOG_DIR`.
+- `revoke_ip.sh` does not read `.env` (no NPM/Docker vars required). It uses `STATE_DIR` and `LOG_DIR`, but an invalid `CONFIG_DIR` override still makes it exit `1`.

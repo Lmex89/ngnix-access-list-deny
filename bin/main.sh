@@ -8,6 +8,12 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 source "$REPO_ROOT/lib/npm_client.sh"
 source "$REPO_ROOT/lib/env.sh"
 
+# No options: ignoring one (e.g. --dry-run) would start a live run.
+if (($#)); then
+  echo "Usage: $(basename "$0")   (no options; preview with: ngnix.sh --dry-run)" >&2
+  exit 1
+fi
+
 resolve_paths "$REPO_ROOT" || exit 1
 export STATUS_LOG="$LOG_DIR/pipeline_status.log"
 

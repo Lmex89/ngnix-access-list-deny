@@ -405,6 +405,19 @@ class AccessListUpdateTest(FailurePathsMixin, unittest.TestCase):
         self.run_update("198.51.100.1\n", "--dry-run")
         self.assertEqual(self.updates, [])
 
+    def test_unknown_arguments_abort_without_put(self):
+        # A mistyped --dry-run must never fall through to a live Apply.
+        for args in (["--dryrun"], ["--dry-run", "extra"], [""]):
+            with self.subTest(args=args):
+                seed_blocklist_db(self.directory / "blocklist.db", ["198.51.100.1"])
+                result = subprocess.run(
+                    ["bash", str(self.directory / "bin" / "ngnix.sh"), *args],
+                    capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("Usage:", result.stderr)
+                self.assertEqual(self.updates, [])
+
     def test_dry_run_previews_same_payload_without_put(self):
         self.current["clients"] = [{"directive": "deny", "address": "203.0.113.7"}]
         seed_blocklist_db(self.directory / "blocklist.db", ["198.51.100.1"])
@@ -2320,7 +2333,7 @@ class ScriptConfigFailureTest(unittest.TestCase):
 class MainPipelineTest(unittest.TestCase):
     """bin/main.sh runs the pipeline and records status via log_status."""
 
-    def run_main(self, reader_exit, nginx_exit):
+    def run_main(self, reader_exit, nginx_exit, *args):
         with tempfile.TemporaryDirectory() as temp:
             directory = Path(temp)
             setup_sandbox(directory, REPO_ROOT / "bin" / "main.sh")
@@ -2330,7 +2343,7 @@ class MainPipelineTest(unittest.TestCase):
             (bin_dir / "ngnix.sh").write_text(
                 f"#!/usr/bin/env bash\nexit {nginx_exit}\n")
             result = subprocess.run(
-                ["bash", str(bin_dir / "main.sh")],
+                ["bash", str(bin_dir / "main.sh"), *args],
                 capture_output=True, text=True, timeout=10,
             )
             log = directory / "pipeline_status.log"
@@ -2342,6 +2355,13 @@ class MainPipelineTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, msg=result.stderr)
         self.assertIn("Starting pipeline", status)
         self.assertIn("Pipeline completed successfully", status)
+
+    def test_arguments_run_no_step(self):
+        # main.sh takes no options; "--dry-run" must not start a live run.
+        result, status = self.run_main(0, 0, "--dry-run")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Usage:", result.stderr)
+        self.assertEqual(status, "")
 
     def test_reader_failure_is_logged_and_fails(self):
         result, status = self.run_main(1, 0)

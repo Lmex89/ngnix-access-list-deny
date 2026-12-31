@@ -65,7 +65,7 @@ Execute the real scripts in `bin/` through the harness (which injects `CONFIG_DI
 "$HARNESS" run --run-dir "$RUN_DIR" --evidence <feature>/<step>.json -- <script.sh> [args...]
 ```
 
-- Pass extra env vars (e.g., stubbed `docker` via `PATH`, or `NPM_MAX_TIME`) with repeatable `--env KEY=VALUE`.
+- Pass extra env vars (e.g., a stubbed `docker`, or `NPM_MAX_TIME`; stub `docker` via `PATH` only for a direct Scrape, and see [`features/pipeline.md`](./features/pipeline.md) for `main.sh`) with repeatable `--env KEY=VALUE`.
 - Read-only inspection of live mock state, recorded `PUT` requests, `blocklist.db` rows, `access_list_backups/`, `blocklist_backups/`, `.apply_pending_*`, and the last 20 lines of `pipeline_status.log`:
 
   ```bash
@@ -96,7 +96,7 @@ Proof standards:
 - Capture the **action and resulting state**: use `--evidence <feature>/<step>.json` on `run` (records full command, redacted env overrides, timestamps, stdout, stderr, exit code) AND `inspect --output <feature>/state.json` (records mock Access List, `PUT` history, `blocklist.db` rows, backup filenames, `.apply_pending_*`, and `pipeline_status.log`).
 - Verify side effects alongside stdout/stderr: check `blocklist.db` rows, `access_list_backups/`, `blocklist_backups/`, `.apply_pending_<id>`, and `logs.txt` (in Docker mode).
 - Verify dry-run claims by observation: for `ngnix.sh --dry-run`, inspect `mock.update_count` (must stay unchanged — no `PUT`) **and** `access_list_backups` (a `*_dry_run_*.json` backup **is** written).
-- Mocks sit strictly at the two external boundaries (NPM HTTP API, and a stubbed `docker` binary when proving Docker-mode Scrape or `main.sh`). All `bin/*.sh` and `lib/*.sh` code runs unmodified.
+- Mocks sit strictly at the two external boundaries (NPM HTTP API, and a stubbed `docker` command when proving Docker-mode Scrape or `main.sh`). All `bin/*.sh` and `lib/*.sh` code runs unmodified.
 
 ## Cleanup
 
