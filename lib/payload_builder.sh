@@ -150,14 +150,15 @@ _payload_differs_from_live() {
 # (see _payload_differs_from_live), else "false".
 # Usage: plan_access_list_apply <live_json_file> <client_ips_file> <payload_out> <new_ips_out>
 plan_access_list_apply() {
+  local live_file="$1" client_ips_file="$2" payload_out="$3" new_ips_out="$4"
   local current new_denies payload payload_jq
-  current=$(cat "$1") || return 1
-  new_denies=$(jq -Rsc --slurpfile live "$1" '
+  current=$(cat "$live_file") || return 1
+  new_denies=$(jq -Rsc --slurpfile live "$live_file" '
     split("\n")
     | map(select(length > 0))
     | . - ($live[0].clients | map(select(.directive == "deny") | .address))
     | map({directive: "deny", address: .})
-  ' "$2") || return 1
+  ' "$client_ips_file") || return 1
   payload_jq=$(_access_list_payload_jq)
   # Deny-first is Apply only. Stdin, not --argjson: one argument is capped at
   # 128 KiB by the kernel.
@@ -168,7 +169,7 @@ plan_access_list_apply() {
     | .clients |= sort_by([(if .directive == "deny" then 0 else 1 end), .address])
     | with_allow_all
   ') || return 1
-  printf '%s\n' "$payload" >"$3" || return 1
-  printf '%s\n' "$new_denies" | jq -r '.[].address' >"$4" || return 1
+  printf '%s\n' "$payload" >"$payload_out" || return 1
+  printf '%s\n' "$new_denies" | jq -r '.[].address' >"$new_ips_out" || return 1
   _payload_differs_from_live "$current" "$payload"
 }

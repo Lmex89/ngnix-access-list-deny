@@ -39,8 +39,8 @@ main() {
   # shellcheck disable=SC2154 # ACCESS_LIST_ID is exported by init_env from .env
   BACKUP_FILE=$(resolve_rollback_backup "$STATE_DIR" "$ACCESS_LIST_ID" "${1:-}") || exit 1
 
-  local PAYLOAD
-  PAYLOAD=$(plan_rollback_restore "$BACKUP_FILE") || exit 1
+  local payload
+  payload=$(plan_rollback_restore "$BACKUP_FILE") || exit 1
 
   # --- Authenticate, fetch, and validate live access list (for safety backup) ---
   local tmp_dir
@@ -60,7 +60,7 @@ main() {
   local response_file="$tmp_dir/rollback_response.json"
   local safety_backup_file
   safety_backup_file=$(commit_access_list_rollback \
-    "$STATE_DIR" "$ACCESS_LIST_ID" "$current" "$PAYLOAD" "$response_file") || exit 1
+    "$STATE_DIR" "$ACCESS_LIST_ID" "$current" "$payload" "$response_file") || exit 1
 
   # The restore is already applied: a display failure must not fail the run.
   jq . "$response_file" || {

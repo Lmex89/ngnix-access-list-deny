@@ -112,10 +112,11 @@ lines look like `[Client 203.0.113.9] denied`.
   `blocklist_db_import_file`, revocation, and self-contained 30-copy online backups;
   publishes its own `blocklist.db` copies; backup cleanup warnings call `log_status` from
   `lib/env.sh` when defined), `ip_extractor.sh` (`extract_client_ip_lines`, used by Scrape;
-  depends on `validate_ipv4` from `lib/blocklist_db.sh`), `payload_builder.sh` (pure,
-  in-process owner of the canonical Access List shape check `require_valid_access_list`,
-  Apply/Dry Run planning `plan_access_list_apply` and Rollback planning
-  `plan_rollback_restore`; `_`-prefixed helpers are private).
+  depends on `validate_ipv4` from `lib/blocklist_db.sh`), `payload_builder.sh` (owner of
+  the canonical Access List shape check `require_valid_access_list`, Apply/Dry Run planning
+  `plan_access_list_apply` and Rollback planning `plan_rollback_restore`; no network or
+  Blocklist database access, logs failures via `log_status`, writes caller-provided output
+  files; `_`-prefixed helpers are private).
 - `_npm_api_request` resets private `_NPM_HTTP_CODE`/`_NPM_BODY` each call and logs curl
   failures; callers must propagate failures (`|| return 1` / `|| exit 1`), never rely on
   `set -e` inside `$(…)`.
