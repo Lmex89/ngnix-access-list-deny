@@ -232,7 +232,7 @@ class FailurePathsMixin:
         self.assert_backup_step_failure("mkdir", "return 1", "Failed to create backup directory")
 
     def test_backup_jq_failure_fails_loudly_without_put(self):
-        # authenticate/fetch use jq -n/-r/-e; only write_backup calls bare `jq .`.
+        # auth/fetch use jq -n/-r/-e; only _write_access_list_backup calls bare `jq .` on stdin.
         self.assert_backup_step_failure(
             "jq", 'if [[ "$1" == "." && $# -eq 1 ]]; then return 1; fi\ncommand jq "$@"'
         )
@@ -802,9 +802,10 @@ class AccessListUpdateTest(FailurePathsMixin, unittest.TestCase):
         )
 
     def test_apply_and_dry_run_work_without_legacy_blocklist_modules(self):
-        for legacy in ("blocklist.sh", "ipv4_validator.sh"):
+        for legacy in ("blocklist.sh", "ipv4_validator.sh", "backup_naming.sh"):
             self.assertFalse((self.directory / "lib" / legacy).exists())
         seed_blocklist_db(self.directory / "blocklist.db", ["198.51.100.1", "garbage", "10.0.0.2\r"])
+        backup_dir = self.directory / "access_list_backups"
 
         preview = subprocess.run(
             ["bash", str(self.directory / "bin" / "ngnix.sh"), "--dry-run"],
@@ -815,6 +816,7 @@ class AccessListUpdateTest(FailurePathsMixin, unittest.TestCase):
         preview_denies = {r["address"] for r in json.loads(preview.stdout)["clients"] if r["directive"] == "deny"}
         self.assertIn("198.51.100.1", preview_denies)
         self.assertIn("10.0.0.2\\r", preview.stderr)
+        self.assertEqual(len(list(backup_dir.glob("access_list_2_dry_run_*.json"))), 1)
 
         applied = subprocess.run(
             ["bash", str(self.directory / "bin" / "ngnix.sh")],
@@ -825,6 +827,8 @@ class AccessListUpdateTest(FailurePathsMixin, unittest.TestCase):
         applied_denies = {r["address"] for r in self.updates[0]["clients"] if r["directive"] == "deny"}
         self.assertEqual(applied_denies, {"198.51.100.1", "203.0.113.7"})
         self.assertIn("2 malformed line(s) rejected", self.status_log_text())
+        self.assertEqual(len(list(backup_dir.glob("access_list_2_[0-9]*.json"))), 1)
+        self.assertFalse((self.directory / ".apply_pending_2").exists())
 
     def test_dry_run_after_import_matches_imported_ips(self):
         shutil.copy(IMPORT_SCRIPT, self.directory / "bin" / IMPORT_SCRIPT.name)
@@ -938,28 +942,6 @@ class AccessListUpdateTest(FailurePathsMixin, unittest.TestCase):
                 result = self.run_script(env_extra=env)
                 self.assert_fails_loudly(result)
                 self.assertIn(f"{name} must be an absolute path", result.stderr)
-
-    def test_apply_and_dry_run_work_without_backup_naming(self):
-        self.assertFalse((self.directory / "lib" / "backup_naming.sh").exists())
-        seed_blocklist_db(self.directory / "blocklist.db", ["198.51.100.1"])
-        backup_dir = self.directory / "access_list_backups"
-
-        preview = subprocess.run(
-            ["bash", str(self.directory / "bin" / "ngnix.sh"), "--dry-run"],
-            capture_output=True, text=True, timeout=10,
-        )
-        self.assertEqual(preview.returncode, 0, msg=preview.stderr)
-        self.assertEqual(self.updates, [])
-        self.assertEqual(len(list(backup_dir.glob("access_list_2_dry_run_*.json"))), 1)
-
-        applied = subprocess.run(
-            ["bash", str(self.directory / "bin" / "ngnix.sh")],
-            capture_output=True, text=True, timeout=10,
-        )
-        self.assertEqual(applied.returncode, 0, msg=applied.stderr)
-        self.assertEqual(len(self.updates), 1)
-        self.assertEqual(len(list(backup_dir.glob("access_list_2_[0-9]*.json"))), 1)
-        self.assertFalse((self.directory / ".apply_pending_2").exists())
 
     def test_same_second_backups_leave_two_distinct_files(self):
         hook = self.directory / "fake_date.sh"
@@ -1092,6 +1074,10 @@ class RollbackTest(FailurePathsMixin, unittest.TestCase):
     def status_log_text(self):
         log = self.directory / "pipeline_status.log"
         return log.read_text() if log.exists() else ""
+
+    def _clear_backups(self):
+        for f in (self.directory / "access_list_backups").iterdir():
+            f.unlink()
 
     def run_rollback(self, *args):
         return subprocess.run(
@@ -1282,8 +1268,7 @@ class RollbackTest(FailurePathsMixin, unittest.TestCase):
     def test_empty_backup_directory_gives_clear_error(self):
         # When the backup directory exists but is empty, rollback must fail with a clear error.
         backup_dir = self.directory / "access_list_backups"
-        for f in backup_dir.iterdir():
-            f.unlink()
+        self._clear_backups()
         result = self.run_rollback()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("No backup files found", result.stderr)
@@ -1350,8 +1335,7 @@ class RollbackTest(FailurePathsMixin, unittest.TestCase):
 
     def test_malformed_backup_names_are_warned_and_ignored(self):
         backup_dir = self.directory / "access_list_backups"
-        for f in backup_dir.iterdir():
-            f.unlink()
+        self._clear_backups()
         # Looks newer but does not follow the naming scheme.
         (backup_dir / "access_list_2_20260109_15000.json").write_text("{}")
         good = dict(self.backup_fixture, clients=[{"directive": "deny", "address": "10.20.30.40"}])
@@ -1363,8 +1347,7 @@ class RollbackTest(FailurePathsMixin, unittest.TestCase):
 
     def test_only_malformed_names_gives_clear_error(self):
         backup_dir = self.directory / "access_list_backups"
-        for f in backup_dir.iterdir():
-            f.unlink()
+        self._clear_backups()
         (backup_dir / "access_list_2_20260109_15000.json").write_text("{}")
         result = self.run_rollback()
         self.assertNotEqual(result.returncode, 0)
@@ -1372,8 +1355,7 @@ class RollbackTest(FailurePathsMixin, unittest.TestCase):
 
     def test_newest_is_chosen_across_year_boundary(self):
         backup_dir = self.directory / "access_list_backups"
-        for f in backup_dir.iterdir():
-            f.unlink()
+        self._clear_backups()
         for name, address in [
             ("access_list_2_20251231_235959.json", "10.0.0.31"),
             ("access_list_2_20260101_000000.json", "10.0.0.1"),
@@ -1469,8 +1451,7 @@ class RollbackTest(FailurePathsMixin, unittest.TestCase):
         env_file = self.directory / ".env"
         env_file.write_text(env_file.read_text().replace("ACCESS_LIST_ID=2", "ACCESS_LIST_ID=1.1"))
         backup_dir = self.directory / "access_list_backups"
-        for f in backup_dir.iterdir():
-            f.unlink()
+        self._clear_backups()
         decoy = dict(self.backup_fixture, clients=[{"directive": "deny", "address": "198.51.100.99"}])
         target = dict(self.backup_fixture, clients=[{"directive": "deny", "address": "198.51.100.11"}])
         (backup_dir / "access_list_1x1_20260105_000000.json").write_text(json.dumps(decoy))
@@ -1484,8 +1465,7 @@ class RollbackTest(FailurePathsMixin, unittest.TestCase):
 
     def test_other_access_lists_are_ignored_silently(self):
         backup_dir = self.directory / "access_list_backups"
-        for f in backup_dir.iterdir():
-            f.unlink()
+        self._clear_backups()
         (backup_dir / "access_list_3_20260105_000000.json").write_text(json.dumps(self.backup_fixture))
 
         result = self.run_rollback()
@@ -1516,8 +1496,7 @@ class RollbackTest(FailurePathsMixin, unittest.TestCase):
 
     def test_select_newest_handles_same_second_suffix_and_ignores_suffixed_safety(self):
         backup_dir = self.directory / "access_list_backups"
-        for f in backup_dir.iterdir():
-            f.unlink()
+        self._clear_backups()
         for name, ip in (
             ("access_list_2_20261227_115959.json", "198.51.100.1"),
             ("access_list_2_20261227_120000.json", "198.51.100.2"),
@@ -1538,8 +1517,7 @@ class RollbackTest(FailurePathsMixin, unittest.TestCase):
 
     def test_select_newest_ignores_dry_run_backups_without_warning(self):
         backup_dir = self.directory / "access_list_backups"
-        for f in backup_dir.iterdir():
-            f.unlink()
+        self._clear_backups()
         for name, ip in (
             ("access_list_2_20261227_120000.json", "198.51.100.20"),
             ("access_list_2_dry_run_20261227_120005.json", "198.51.100.50"),
@@ -1558,8 +1536,7 @@ class RollbackTest(FailurePathsMixin, unittest.TestCase):
 
     def test_only_dry_run_backups_gives_clear_error_without_warning(self):
         backup_dir = self.directory / "access_list_backups"
-        for f in backup_dir.iterdir():
-            f.unlink()
+        self._clear_backups()
         (backup_dir / "access_list_2_dry_run_20261227_120005.json").write_text(
             json.dumps(self.backup_fixture)
         )
