@@ -48,15 +48,19 @@ main() {
 
   require_valid_access_list "Failed to build restore payload from $BACKUP_FILE" "$BACKUP_FILE" || exit 1
 
-  # --- Authenticate ---
-  authenticate
-
-  # --- Fetch current access list (for safety backup) ---
+  # --- Authenticate, fetch, and validate live access list (for safety backup) ---
+  local tmp_dir
+  tmp_dir=$(mktemp -d) || {
+    echo "ERROR: Failed to create temporary file" >&2
+    log_status "ERROR: Failed to create temporary file"
+    exit 1
+  }
+  # shellcheck disable=SC2064
+  trap "rm -rf '$tmp_dir'" EXIT
+  local current_file="$tmp_dir/current_access_list.json"
+  fetch_live_access_list "$ACCESS_LIST_ID" "$current_file" || exit 1
   local CURRENT
-  CURRENT=$(fetch_access_list)
-
-  # --- Validate live access list shape before taking a safety backup or writing ---
-  require_valid_access_list "Invalid access list response from API" <<<"$CURRENT" || exit 1
+  CURRENT=$(cat "$current_file")
 
   # --- Build restore payload ---
   # ORDERING DECISION: Rollback preserves the backup's client order (no deny-first

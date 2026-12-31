@@ -37,21 +37,28 @@ main() {
     exit 0
   fi
 
-  # --- Authenticate ---
-  authenticate
+  # --- Create temp dir cleaned up on exit ---
+  local tmp_dir
+  tmp_dir=$(mktemp -d) || {
+    echo "ERROR: Failed to create temporary file" >&2
+    log_status "ERROR: Failed to create temporary file"
+    exit 1
+  }
+  # shellcheck disable=SC2064
+  trap "rm -rf '$tmp_dir'" EXIT
 
-  # --- Fetch current access list ---
-  CURRENT=$(fetch_access_list)
-
-  # --- Validate live access list shape before planning or writing ---
-  require_valid_access_list "Invalid access list response from API" <<<"$CURRENT" || exit 1
+  # --- Authenticate, fetch, and validate live access list ---
+  local current_file="$tmp_dir/current_access_list.json"
+  fetch_live_access_list "$ACCESS_LIST_ID" "$current_file" || exit 1
+  local CURRENT
+  CURRENT=$(cat "$current_file")
 
   # --- Extract currently denied IPs ---
   local CURRENT_DENY_IPS_JSON
   CURRENT_DENY_IPS_JSON=$(jq -c '
     (.clients // [])
     | map(select(.directive == "deny") | .address)
-  ' <<<"$CURRENT") || {
+  ' "$current_file") || {
     echo "ERROR: Failed to extract current deny IPs from API response" >&2
     echo "DEBUG: API Response: $(echo "$CURRENT" | head -c 500)" >&2
     log_status "ERROR: Failed to extract current deny IPs from API response"
@@ -67,14 +74,6 @@ main() {
   fi
 
   # --- Read active entries from blocklist.db and validate at the trust boundary ---
-  local tmp_dir
-  tmp_dir=$(mktemp -d) || {
-    echo "ERROR: Failed to create temporary file" >&2
-    log_status "ERROR: Failed to create temporary file"
-    exit 1
-  }
-  # shellcheck disable=SC2064
-  trap "rm -rf '$tmp_dir'" EXIT
   local deny_rules_file="$tmp_dir/deny_rules_file"
   local valid_ips_file="$tmp_dir/valid_ips_file"
   local current_deny_file="$tmp_dir/current_deny_file"
