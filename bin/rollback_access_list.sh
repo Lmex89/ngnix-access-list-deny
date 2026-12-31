@@ -36,6 +36,7 @@ main() {
   fi
 
   local BACKUP_FILE
+  # shellcheck disable=SC2154 # ACCESS_LIST_ID is exported by init_env from .env
   BACKUP_FILE=$(resolve_rollback_backup "$STATE_DIR" "$ACCESS_LIST_ID" "${1:-}") || exit 1
 
   if ! jq empty "$BACKUP_FILE" >/dev/null 2>&1; then

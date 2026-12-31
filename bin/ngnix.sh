@@ -46,6 +46,7 @@ main() {
 
   # --- Authenticate, fetch, and validate live access list ---
   local current_file="$tmp_dir/current_access_list.json"
+  # shellcheck disable=SC2154 # ACCESS_LIST_ID is exported by init_env from .env
   fetch_live_access_list "$ACCESS_LIST_ID" "$current_file" || exit 1
   local CURRENT
   CURRENT=$(cat "$current_file")
