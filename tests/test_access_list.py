@@ -516,9 +516,8 @@ class AccessListUpdateTest(FailurePathsMixin, unittest.TestCase):
                 result = self.run_script()
                 self.assert_fails_loudly(result)
                 self.assertTrue(self.status_log_text().strip(), msg=f"empty status log for {label}")
-                if payload != []:
-                    self.assertIn("not a valid Access List", result.stderr)
-                    self.assertIn("not a valid Access List", self.status_log_text())
+                self.assertIn("not a valid Access List", result.stderr)
+                self.assertIn("not a valid Access List", self.status_log_text())
                 self.assertEqual(list(backup_dir.glob("*.json")) if backup_dir.exists() else [], [])
 
     def test_dry_run_handles_payload_larger_than_one_argument(self):
@@ -1096,12 +1095,14 @@ class RollbackTest(FailurePathsMixin, unittest.TestCase):
 
     def test_rollback_rejects_unexpected_live_response_shape(self):
         backup_dir = self.directory / "access_list_backups"
-        self.current = {}
-        result = self.run_script()
-        self.assert_fails_loudly(result)
-        self.assertIn("not a valid Access List", result.stderr)
-        self.assertIn("not a valid Access List", self.status_log_text())
-        self.assertEqual(list(backup_dir.glob("access_list_2_before_rollback_*.json")), [])
+        for label, payload in [("empty object", {}), ("top-level array", [])]:
+            with self.subTest(label=label):
+                self.current = payload
+                result = self.run_script()
+                self.assert_fails_loudly(result)
+                self.assertIn("not a valid Access List", result.stderr)
+                self.assertIn("not a valid Access List", self.status_log_text())
+                self.assertEqual(list(backup_dir.glob("access_list_2_before_rollback_*.json")), [])
 
     def test_rollback_writes_safety_backup_and_status_record(self):
         result = self.run_rollback()
