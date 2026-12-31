@@ -102,7 +102,7 @@ lines look like `[Client 203.0.113.9] denied`.
   PATH pinning), `npm_client.sh` (unified Access List remote-state module: PATH pin for cron,
   curl timeouts `NPM_CONNECT_TIMEOUT`/`NPM_MAX_TIME` default 10s/30s, auth, shape-validated
   fetch, tagged atomic JSON backups, rollback snapshot resolution, and unfinished-Apply
-  pending-marker lifecycle via `fetch_live_access_list`, `access_list_update_pending`,
+  pending-marker lifecycle via `fetch_live_access_list`, `access_list_apply_pending`,
   `save_dry_run_backup`, `commit_access_list_apply`, `resolve_rollback_backup`, and
   `commit_access_list_rollback`; depends on `env.sh` and `payload_builder.sh`),
   `blocklist_db.sh` (single owner of SQLite Blocklist paths, queries,

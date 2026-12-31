@@ -38,6 +38,13 @@ def compact_size(value):
     return len(json.dumps(value, separators=(",", ":")))
 
 
+def fake_backup_date_body(stamp):
+    return (
+        f'if [[ "$1" == "+%Y%m%d_%H%M%S" ]]; then echo "{stamp}"; return 0; fi\n'
+        'command date "$@"'
+    )
+
+
 def setup_sandbox(directory, *scripts):
     if scripts:
         bin_dir = directory / "bin"
@@ -939,10 +946,7 @@ class AccessListUpdateTest(FailurePathsMixin, unittest.TestCase):
 
     def test_same_second_backups_leave_two_distinct_files(self):
         hook = self.directory / "fake_date.sh"
-        hook.write_text(
-            'date() {\n  if [[ "$1" == "+%Y%m%d_%H%M%S" ]]; then echo "20261227_120000"; return; fi\n'
-            '  command date "$@"\n}\n'
-        )
+        hook.write_text(f'date() {{\n{fake_backup_date_body("20261227_120000")}\n}}\n')
         backup_dir = self.directory / "access_list_backups"
         cases = [
             ("apply", (), "access_list_2_20261227_120000.json", "access_list_2_20261227_120000_1.json"),
@@ -975,10 +979,7 @@ class AccessListUpdateTest(FailurePathsMixin, unittest.TestCase):
 
     def test_same_second_concurrent_backups_leave_two_distinct_files(self):
         hook = self.directory / "fake_date.sh"
-        hook.write_text(
-            'date() {\n  if [[ "$1" == "+%Y%m%d_%H%M%S" ]]; then echo "20261227_120000"; return; fi\n'
-            '  command date "$@"\n}\n'
-        )
+        hook.write_text(f'date() {{\n{fake_backup_date_body("20261227_120000")}\n}}\n')
         seed_blocklist_db(self.directory / "blocklist.db", ["198.51.100.1"])
         env = {**os.environ, "BASH_ENV": str(hook)}
         cmd = ["bash", str(self.directory / "bin" / "ngnix.sh")]
@@ -1477,10 +1478,7 @@ class RollbackTest(FailurePathsMixin, unittest.TestCase):
 
     def test_same_second_safety_backups_leave_two_distinct_files(self):
         backup_dir = self.directory / "access_list_backups"
-        fake_date_body = (
-            'if [[ "$1" == "+%Y%m%d_%H%M%S" ]]; then echo "20261227_120000"; return 0; fi\n'
-            'command date "$@"'
-        )
+        fake_date_body = fake_backup_date_body("20261227_120000")
         first_current = dict(self.current, clients=[{"directive": "deny", "address": "192.0.2.1"}])
         second_current = dict(self.current, clients=[{"directive": "deny", "address": "192.0.2.2"}])
 

@@ -10,8 +10,9 @@
 #   STATUS_LOG   - optional; log_status (lib/env.sh) is a no-op when unset
 #   NPM_CONNECT_TIMEOUT / NPM_MAX_TIME - optional curl timeouts (default 10 / 30)
 #
-# Failure convention: functions print to stderr, write a status record and
-# `return 1`; callers run under `set -e` (or add `|| exit 1`).
+# Failure convention: functions print to stderr and `return 1`; HTTP, backup-write,
+# and marker failures also write to `pipeline_status.log`, while Rollback snapshot
+# resolution errors report on stderr only. Callers run under `set -e` (or `|| exit 1`).
 
 # Globals above are provided by the caller, not assigned here.
 # shellcheck disable=SC2154
@@ -140,14 +141,10 @@ _backup_stem() {
   printf 'access_list_%s' "$access_list_id"
 }
 
-_backup_timestamp() {
-  date '+%Y%m%d_%H%M%S'
-}
-
 _backup_name() {
   local access_list_id="${1:-}" kind="${2:-apply}" stem stamp
   stem=$(_backup_stem "$access_list_id") || return 1
-  stamp=$(_backup_timestamp) || return 1
+  stamp=$(date '+%Y%m%d_%H%M%S') || return 1
   case "$kind" in
     apply) printf '%s_%s.json' "$stem" "$stamp" ;;
     dry_run) printf '%s_dry_run_%s.json' "$stem" "$stamp" ;;
@@ -299,8 +296,8 @@ fetch_live_access_list() {
 }
 
 # Return 0 if an unfinished Apply marker exists for this Access List, 1 otherwise.
-# Usage: access_list_update_pending <state_dir> <access_list_id>
-access_list_update_pending() {
+# Usage: access_list_apply_pending <state_dir> <access_list_id>
+access_list_apply_pending() {
   local marker
   marker=$(_access_list_marker_path "${1:-}" "${2:-}") || return 1
   [[ -e "$marker" ]]
