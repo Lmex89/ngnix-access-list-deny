@@ -9,7 +9,7 @@
 #   NPM_URL, NPM_EMAIL, NPM_PASSWORD  - from .env
 #   STATUS_LOG   - optional; log_status (lib/env.sh) is a no-op when unset
 #   NPM_CONNECT_TIMEOUT / NPM_MAX_TIME - optional curl timeouts (default 10 / 30)
-# Temporary compatibility shim: put_access_list (sets BODY until #79).
+# Temporary compatibility shim: put_access_list (sets BODY; removed in #80).
 #
 # Failure convention: functions print to stderr, write a status record and
 # `return 1`; callers run under `set -e` (or add `|| exit 1`).
@@ -215,6 +215,50 @@ _write_access_list_backup() {
   printf '%s\n' "$backup_file"
 }
 
+# Pick the newest Apply backup by parsing the YYYYMMDD_HHMMSS timestamp and
+# optional _<seq> tie-breaker as base-10 integers. Safety and Dry Run backups
+# are ignored silently; other unrecognized filenames for this ID warn on stderr.
+_select_newest_apply_backup() {
+  local backup_dir="${1:-}" access_list_id="${2:-}"
+  if [[ -z "$backup_dir" ]]; then
+    echo "ERROR: backup_dir is required" >&2
+    return 1
+  fi
+
+  local stem
+  stem=$(_backup_stem "$access_list_id") || return 1
+
+  local best_file="" best_ts=0 best_seq=-1
+  local path name numeric_ts numeric_seq
+
+  while IFS= read -r path; do
+    name="${path##*/}"
+    # Quoted parts of a =~ pattern match literally, so an ID with regex
+    # metacharacters cannot change the match.
+    if [[ "$name" =~ ^"$stem"_([0-9]{8})_([0-9]{6})(_([0-9]+))?\.json$ ]]; then
+      numeric_ts="${BASH_REMATCH[1]}${BASH_REMATCH[2]}"
+      numeric_seq="${BASH_REMATCH[4]:-0}"
+      # 10# forces base 10 so a leading zero is never read as octal.
+      if ((10#$numeric_ts > best_ts || (10#$numeric_ts == best_ts && 10#$numeric_seq > best_seq))); then
+        best_ts=$((10#$numeric_ts))
+        best_seq=$((10#$numeric_seq))
+        best_file="$path"
+      fi
+    elif [[ "$name" =~ ^"$stem"_("before_rollback"|"dry_run")_[0-9]{8}_[0-9]{6}(_[0-9]+)?\.json$ ]]; then
+      : # safety and Dry Run backups: never selected by default
+    elif [[ "$name" == "$stem"_* ]]; then
+      echo "Warning: ignoring backup with unrecognised name: $name" >&2
+    fi
+  done < <(find "$backup_dir" -maxdepth 1 -type f -name '*.json' | sort)
+
+  if [[ -z "$best_file" ]]; then
+    echo "No backup files found for access list $access_list_id in $backup_dir" >&2
+    return 1
+  fi
+
+  printf '%s\n' "$best_file"
+}
+
 # ---------------------------------------------------------------------------
 # Public Access List remote-state operations
 # ---------------------------------------------------------------------------
@@ -300,6 +344,68 @@ commit_access_list_apply() {
     log_status "WARNING: Failed to remove marker $marker"
   }
   printf '%s\n' "$backup_file"
+}
+
+# Resolve a Rollback target to a full path: explicit file path, bare filename
+# inside <state_dir>/access_list_backups, or the newest Apply Backup when
+# requested_file is omitted. Prints the resolved path to stdout.
+# Usage: resolve_rollback_backup <state_dir> <access_list_id> [requested_file]
+resolve_rollback_backup() {
+  local state_dir="${1:-}" access_list_id="${2:-}" requested_file="${3:-}"
+  local backup_dir
+  backup_dir=$(_access_list_backup_dir "$state_dir") || return 1
+
+  if [[ ! -d "$backup_dir" ]]; then
+    echo "Backup directory not found: $backup_dir" >&2
+    return 1
+  fi
+
+  if [[ -z "$requested_file" ]]; then
+    _select_newest_apply_backup "$backup_dir" "$access_list_id"
+    return
+  fi
+
+  if [[ -f "$requested_file" ]]; then
+    printf '%s\n' "$requested_file"
+    return 0
+  fi
+
+  if [[ -f "$backup_dir/$requested_file" ]]; then
+    printf '%s\n' "$backup_dir/$requested_file"
+    return 0
+  fi
+
+  echo "Backup file not found: $requested_file" >&2
+  return 1
+}
+
+# Save a tagged pre-Rollback safety Backup, PUT the restore payload without
+# touching the pending marker, write the proxy response JSON to
+# <out_response_file>, and print the saved safety Backup path to stdout.
+# Usage: commit_access_list_rollback <state_dir> <access_list_id>
+#          <current_json> <payload_json> <out_response_file>
+commit_access_list_rollback() {
+  local state_dir="${1:-}" access_list_id="${2:-}" current_json="${3:-}"
+  local payload_json="${4:-}" out_response_file="${5:-}"
+  if [[ -z "$out_response_file" ]]; then
+    echo "ERROR: Failed to restore access list: out_response_file is required" >&2
+    log_status "ERROR: Failed to restore access list: out_response_file is required"
+    return 1
+  fi
+
+  local safety_backup_file
+  safety_backup_file=$(_write_access_list_backup \
+    "$state_dir" "$access_list_id" "$current_json" "safety") || return 1
+
+  _npm_put_access_list "$payload_json" "restore" "$access_list_id" || return 1
+
+  printf '%s\n' "$_NPM_BODY" >"$out_response_file" || {
+    echo "ERROR: Failed to write restore response to $out_response_file" >&2
+    log_status "ERROR: Failed to write restore response to $out_response_file"
+    return 1
+  }
+
+  printf '%s\n' "$safety_backup_file"
 }
 
 # Temporary compatibility shim for lib/backup_naming.sh and Rollback's $BODY
