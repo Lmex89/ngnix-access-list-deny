@@ -915,6 +915,114 @@ class AccessListUpdateTest(FailurePathsMixin, unittest.TestCase):
                 self.assert_fails_loudly(result)
                 self.assertIn(f"{name} must be an absolute path", result.stderr)
 
+    def test_apply_and_dry_run_work_without_backup_naming(self):
+        (self.directory / "lib" / "backup_naming.sh").unlink()
+        seed_blocklist_db(self.directory / "blocklist.db", ["198.51.100.1"])
+        backup_dir = self.directory / "access_list_backups"
+
+        preview = subprocess.run(
+            ["bash", str(self.directory / "bin" / "ngnix.sh"), "--dry-run"],
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(preview.returncode, 0, msg=preview.stderr)
+        self.assertEqual(self.updates, [])
+        self.assertEqual(len(list(backup_dir.glob("access_list_2_dry_run_*.json"))), 1)
+
+        applied = subprocess.run(
+            ["bash", str(self.directory / "bin" / "ngnix.sh")],
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(applied.returncode, 0, msg=applied.stderr)
+        self.assertEqual(len(self.updates), 1)
+        self.assertEqual(len(list(backup_dir.glob("access_list_2_[0-9]*.json"))), 1)
+        self.assertFalse((self.directory / ".apply_pending_2").exists())
+
+    def test_same_second_backups_leave_two_distinct_files(self):
+        hook = self.directory / "fake_date.sh"
+        hook.write_text(
+            'date() {\n  if [[ "$1" == "+%Y%m%d_%H%M%S" ]]; then echo "20261227_120000"; return; fi\n'
+            '  command date "$@"\n}\n'
+        )
+        backup_dir = self.directory / "access_list_backups"
+        cases = [
+            ("apply", (), "access_list_2_20261227_120000.json", "access_list_2_20261227_120000_1.json"),
+            ("dry_run", ("--dry-run",), "access_list_2_dry_run_20261227_120000.json", "access_list_2_dry_run_20261227_120000_1.json"),
+        ]
+        seed_blocklist_db(self.directory / "blocklist.db", ["198.51.100.1"])
+        env = {**os.environ, "BASH_ENV": str(hook)}
+        for label, extra_args, first_name, second_name in cases:
+            with self.subTest(kind=label):
+                if backup_dir.exists():
+                    shutil.rmtree(backup_dir)
+                self.current["name"] = f"{label}-1"
+                first = subprocess.run(
+                    ["bash", str(self.directory / "bin" / "ngnix.sh"), *extra_args],
+                    capture_output=True, text=True, timeout=10, env=env,
+                )
+                self.assertEqual(first.returncode, 0, msg=first.stderr)
+                self.current["name"] = f"{label}-2"
+                second = subprocess.run(
+                    ["bash", str(self.directory / "bin" / "ngnix.sh"), *extra_args],
+                    capture_output=True, text=True, timeout=10, env=env,
+                )
+                self.assertEqual(second.returncode, 0, msg=second.stderr)
+                first_path = backup_dir / first_name
+                second_path = backup_dir / second_name
+                self.assertTrue(first_path.is_file(), msg=list(backup_dir.iterdir()))
+                self.assertTrue(second_path.is_file(), msg=list(backup_dir.iterdir()))
+                self.assertEqual(json.loads(first_path.read_text())["name"], f"{label}-1")
+                self.assertEqual(json.loads(second_path.read_text())["name"], f"{label}-2")
+
+    def test_same_second_concurrent_backups_leave_two_distinct_files(self):
+        hook = self.directory / "fake_date.sh"
+        hook.write_text(
+            'date() {\n  if [[ "$1" == "+%Y%m%d_%H%M%S" ]]; then echo "20261227_120000"; return; fi\n'
+            '  command date "$@"\n}\n'
+        )
+        seed_blocklist_db(self.directory / "blocklist.db", ["198.51.100.1"])
+        env = {**os.environ, "BASH_ENV": str(hook)}
+        cmd = ["bash", str(self.directory / "bin" / "ngnix.sh")]
+        p1 = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+        p2 = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+        _, err1 = p1.communicate(timeout=20)
+        _, err2 = p2.communicate(timeout=20)
+        self.assertEqual(p1.returncode, 0, msg=err1)
+        self.assertEqual(p2.returncode, 0, msg=err2)
+        files = sorted((self.directory / "access_list_backups").glob("access_list_2_20261227_120000*.json"))
+        self.assertEqual(len(files), 2, msg=files)
+        for path in files:
+            self.assertEqual(json.loads(path.read_text()), self.current)
+        self.assertEqual(len(self.updates), 2)
+
+    def test_backup_permissions_follow_umask(self):
+        hook = self.directory / "umask.sh"
+        hook.write_text("umask 022\n")
+        result = self.run_script(env_extra={"BASH_ENV": str(hook)})
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        backups = list((self.directory / "access_list_backups").glob("access_list_2_*.json"))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(backups[0].stat().st_mode & 0o777, 0o644)
+
+    def test_apply_backup_failure_creates_no_marker_and_skips_put(self):
+        result = self._run_with_fake_cmd("ln", "return 1")
+        self.assert_fails_loudly(result)
+        self.assertIn("Failed to write backup", result.stderr)
+        self.assertFalse((self.directory / ".apply_pending_2").exists())
+        backup_dir = self.directory / "access_list_backups"
+        self.assertEqual(list(backup_dir.glob("*.json")) if backup_dir.exists() else [], [])
+
+    def test_apply_marker_removal_failure_warns_and_succeeds(self):
+        marker = self.directory / ".apply_pending_2"
+        result = self._run_with_fake_cmd(
+            "rm",
+            f'if [[ "$*" == *"{marker}"* ]]; then return 1; fi\ncommand rm "$@"',
+        )
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertEqual(len(self.updates), 1)
+        self.assertIn("WARNING: Failed to remove marker", result.stderr)
+        self.assertIn("WARNING: Failed to remove marker", self.status_log_text())
+        self.assertTrue(marker.exists())
+
 
 class RollbackTest(FailurePathsMixin, unittest.TestCase):
     """Harness for rollback_access_list.sh against a mock NPM."""

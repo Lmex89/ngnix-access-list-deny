@@ -119,6 +119,19 @@ _access_list_backup_dir() {
   printf '%s/access_list_backups' "$state_dir"
 }
 
+_access_list_marker_path() {
+  local state_dir="${1:-}" access_list_id="${2:-}"
+  if [[ -z "$state_dir" ]]; then
+    echo "ERROR: state_dir is required" >&2
+    return 1
+  fi
+  if [[ -z "$access_list_id" ]]; then
+    echo "ERROR: access_list_id is required" >&2
+    return 1
+  fi
+  printf '%s/.apply_pending_%s' "$state_dir" "$access_list_id"
+}
+
 _backup_stem() {
   local access_list_id="${1:-}"
   if [[ -z "$access_list_id" ]]; then
@@ -240,6 +253,53 @@ fetch_live_access_list() {
   }
 
   require_valid_access_list "Invalid access list response from API" "$out_file" || return 1
+}
+
+# Return 0 if an unfinished Apply marker exists for this Access List, 1 otherwise.
+# Usage: access_list_update_pending <state_dir> <access_list_id>
+access_list_update_pending() {
+  local marker
+  marker=$(_access_list_marker_path "${1:-}" "${2:-}") || return 1
+  [[ -e "$marker" ]]
+}
+
+# Save a tagged Dry Run Backup atomically and print its path to stdout.
+# Usage: save_dry_run_backup <state_dir> <access_list_id> <current_json>
+save_dry_run_backup() {
+  _write_access_list_backup "${1:-}" "${2:-}" "${3:-}" "dry_run"
+}
+
+# Save a tagged Apply Backup, maintain the pending marker around the PUT so a
+# half-failed write is retried on the next Apply, and print the backup path.
+# Usage: commit_access_list_apply <state_dir> <access_list_id> <current_json> <payload_json>
+commit_access_list_apply() {
+  local state_dir="${1:-}" access_list_id="${2:-}" current_json="${3:-}" payload_json="${4:-}"
+  local marker backup_file
+  marker=$(_access_list_marker_path "$state_dir" "$access_list_id") || {
+    echo "ERROR: Failed to commit apply: state_dir and access_list_id are required" >&2
+    log_status "ERROR: Failed to commit apply: state_dir and access_list_id are required"
+    return 1
+  }
+  backup_file=$(_write_access_list_backup "$state_dir" "$access_list_id" "$current_json" "apply") || return 1
+
+  # NPM saves rules before reloading nginx, so a failed PUT can look applied on
+  # the next GET; the marker forces a re-send until PUT succeeds.
+  if [[ -e "$marker" ]]; then
+    log_status "INFO: Retrying unfinished update of access list $access_list_id"
+  fi
+  : >"$marker" || {
+    echo "ERROR: Failed to create marker $marker" >&2
+    log_status "ERROR: Failed to create marker $marker"
+    return 1
+  }
+
+  _npm_put_access_list "$payload_json" "update" "$access_list_id" || return 1
+
+  rm -f "$marker" || {
+    echo "WARNING: Failed to remove marker $marker" >&2
+    log_status "WARNING: Failed to remove marker $marker"
+  }
+  printf '%s\n' "$backup_file"
 }
 
 # Temporary compatibility shim for lib/backup_naming.sh and Rollback's $BODY
