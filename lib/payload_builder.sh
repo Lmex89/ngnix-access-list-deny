@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # lib/payload_builder.sh - Access list payload construction
 # Sourced by ngnix.sh and rollback_access_list.sh
-# Depends on lib/env.sh (log_status, used by require_valid_access_list):
+# Depends on lib/env.sh (log_status, used by require_valid_access_list and
+# plan_rollback_restore):
 # the caller must source lib/env.sh too.
 #
 # Single owner of the safety invariants on the Apply/Rollback path:
@@ -137,6 +138,48 @@ build_access_list_payload() {
 # Usage: build_restore_payload '<backup_json>' [skip_validation]
 build_restore_payload() {
   build_access_list_payload "$1" "[]" true "${2:-false}"
+}
+
+# Rollback planning: validate a Backup snapshot and print its restore payload in
+# one jq pass over the file (never buffered in a variable or an argument).
+# Keeps the Backup's client order (no deny-first sort): Rollback means "put back
+# what was there", with duplicates removed. On failure, reports to stderr and
+# the status log and returns 1.
+# Usage: plan_rollback_restore <backup_file>
+plan_rollback_restore() {
+  local backup_file="$1" shape_jq error_msg
+  shape_jq=$(_access_list_shape_jq)
+  jq -s "${shape_jq}"'
+    assert_access_list(1)
+    | {
+        name,
+        satisfy_any,
+        pass_auth,
+        items: (.items | map({username, password: ""})),
+        clients: (
+          reduce (.clients[] | {directive, address}) as $item ({seen: {}, rules: []};
+            ($item.directive + "|" + $item.address) as $key
+            | if .seen[$key] then . else .seen[$key] = true | .rules += [$item] end)
+          | .rules
+        )
+      }
+    | if any(.clients[]; .directive == "allow" and .address == "all")
+      then .
+      else .clients += [{directive: "allow", address: "all"}]
+      end
+  ' "$backup_file" 2>/dev/null && return 0
+
+  # Failure path only: name the cause.
+  if ! jq empty "$backup_file" >/dev/null 2>&1; then
+    echo "Backup file is not valid JSON: $backup_file" >&2
+    log_status "ERROR: Rollback backup file is not valid JSON: $backup_file"
+    return 1
+  fi
+  error_msg="Failed to build restore payload from $backup_file"
+  require_valid_access_list "$error_msg" "$backup_file" || return 1
+  echo "ERROR: $error_msg" >&2
+  log_status "ERROR: $error_msg"
+  return 1
 }
 
 # Answer whether a planned payload differs from the live Access List.
