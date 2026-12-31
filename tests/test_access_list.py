@@ -38,6 +38,13 @@ def compact_size(value):
     return len(json.dumps(value, separators=(",", ":")))
 
 
+def fake_backup_date_body(stamp):
+    return (
+        f'if [[ "$1" == "+%Y%m%d_%H%M%S" ]]; then echo "{stamp}"; return 0; fi\n'
+        'command date "$@"'
+    )
+
+
 def setup_sandbox(directory, *scripts):
     if scripts:
         bin_dir = directory / "bin"
@@ -84,12 +91,14 @@ def make_npm_handler(state):
 
         def do_POST(self):
             self.rfile.read(int(self.headers["Content-Length"]))
+            state.auth_posts.append(self.path)
             if state.auth_status != 200:
                 self.respond_status(state.auth_status, {"error": "nope"})
                 return
             self.respond({"token": "test-token"})
 
         def do_GET(self):
+            state.auth_headers.append(self.headers["Authorization"])
             if state.get_status != 200:
                 self.respond_status(state.get_status, {"error": "boom"})
                 return
@@ -98,6 +107,7 @@ def make_npm_handler(state):
             self.respond(state.current)
 
         def do_PUT(self):
+            state.auth_headers.append(self.headers["Authorization"])
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             if state.put_status != 200:
                 if state.put_saves_on_error:
@@ -105,6 +115,11 @@ def make_npm_handler(state):
                 self.respond_status(state.put_status, {"error": "boom"})
                 return
             state.updates.append(body)
+            if state.put_raw_body is not None:
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(state.put_raw_body)
+                return
             self.respond(body)
 
     return Handler
@@ -112,10 +127,13 @@ def make_npm_handler(state):
 
 def start_mock_npm(test_case):
     test_case.updates = []
+    test_case.auth_posts = []
+    test_case.auth_headers = []
     test_case.auth_status = 200
     test_case.get_status = 200
     test_case.put_status = 200
     test_case.put_saves_on_error = False
+    test_case.put_raw_body = None
     test_case.delay = 0
     server = ThreadingHTTPServer(("127.0.0.1", 0), make_npm_handler(test_case))
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -148,6 +166,12 @@ class FailurePathsMixin:
         self.assert_fails_loudly(result)
         self.assertIn("Authentication failed (HTTP 401)", result.stderr)
         self.assertIn("Authentication failed (HTTP 401)", self.status_log_text())
+
+    def test_inherited_token_is_ignored(self):
+        result = self.run_script(env_extra={"_NPM_TOKEN": "inherited-token"})
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertEqual(self.auth_posts, ["/api/tokens"])
+        self.assertEqual(set(self.auth_headers), {"Bearer test-token"})
 
     def test_get_non_200_fails_loudly(self):
         self.get_status = 500
@@ -208,7 +232,7 @@ class FailurePathsMixin:
         self.assert_backup_step_failure("mkdir", "return 1", "Failed to create backup directory")
 
     def test_backup_jq_failure_fails_loudly_without_put(self):
-        # authenticate/fetch use jq -n/-r/-e; only write_backup calls bare `jq .`.
+        # auth/fetch use jq -n/-r/-e; only _write_access_list_backup calls bare `jq .` on stdin.
         self.assert_backup_step_failure(
             "jq", 'if [[ "$1" == "." && $# -eq 1 ]]; then return 1; fi\ncommand jq "$@"'
         )
@@ -516,9 +540,8 @@ class AccessListUpdateTest(FailurePathsMixin, unittest.TestCase):
                 result = self.run_script()
                 self.assert_fails_loudly(result)
                 self.assertTrue(self.status_log_text().strip(), msg=f"empty status log for {label}")
-                if payload != []:
-                    self.assertIn("not a valid Access List", result.stderr)
-                    self.assertIn("not a valid Access List", self.status_log_text())
+                self.assertIn("not a valid Access List", result.stderr)
+                self.assertIn("not a valid Access List", self.status_log_text())
                 self.assertEqual(list(backup_dir.glob("*.json")) if backup_dir.exists() else [], [])
 
     def test_dry_run_handles_payload_larger_than_one_argument(self):
@@ -779,9 +802,10 @@ class AccessListUpdateTest(FailurePathsMixin, unittest.TestCase):
         )
 
     def test_apply_and_dry_run_work_without_legacy_blocklist_modules(self):
-        for legacy in ("blocklist.sh", "ipv4_validator.sh"):
+        for legacy in ("blocklist.sh", "ipv4_validator.sh", "backup_naming.sh"):
             self.assertFalse((self.directory / "lib" / legacy).exists())
         seed_blocklist_db(self.directory / "blocklist.db", ["198.51.100.1", "garbage", "10.0.0.2\r"])
+        backup_dir = self.directory / "access_list_backups"
 
         preview = subprocess.run(
             ["bash", str(self.directory / "bin" / "ngnix.sh"), "--dry-run"],
@@ -792,6 +816,7 @@ class AccessListUpdateTest(FailurePathsMixin, unittest.TestCase):
         preview_denies = {r["address"] for r in json.loads(preview.stdout)["clients"] if r["directive"] == "deny"}
         self.assertIn("198.51.100.1", preview_denies)
         self.assertIn("10.0.0.2\\r", preview.stderr)
+        self.assertEqual(len(list(backup_dir.glob("access_list_2_dry_run_*.json"))), 1)
 
         applied = subprocess.run(
             ["bash", str(self.directory / "bin" / "ngnix.sh")],
@@ -802,6 +827,8 @@ class AccessListUpdateTest(FailurePathsMixin, unittest.TestCase):
         applied_denies = {r["address"] for r in self.updates[0]["clients"] if r["directive"] == "deny"}
         self.assertEqual(applied_denies, {"198.51.100.1", "203.0.113.7"})
         self.assertIn("2 malformed line(s) rejected", self.status_log_text())
+        self.assertEqual(len(list(backup_dir.glob("access_list_2_[0-9]*.json"))), 1)
+        self.assertFalse((self.directory / ".apply_pending_2").exists())
 
     def test_dry_run_after_import_matches_imported_ips(self):
         shutil.copy(IMPORT_SCRIPT, self.directory / "bin" / IMPORT_SCRIPT.name)
@@ -916,6 +943,86 @@ class AccessListUpdateTest(FailurePathsMixin, unittest.TestCase):
                 self.assert_fails_loudly(result)
                 self.assertIn(f"{name} must be an absolute path", result.stderr)
 
+    def test_same_second_backups_leave_two_distinct_files(self):
+        hook = self.directory / "fake_date.sh"
+        hook.write_text(f'date() {{\n{fake_backup_date_body("20261227_120000")}\n}}\n')
+        backup_dir = self.directory / "access_list_backups"
+        cases = [
+            ("apply", (), "access_list_2_20261227_120000.json", "access_list_2_20261227_120000_1.json"),
+            ("dry_run", ("--dry-run",), "access_list_2_dry_run_20261227_120000.json", "access_list_2_dry_run_20261227_120000_1.json"),
+        ]
+        seed_blocklist_db(self.directory / "blocklist.db", ["198.51.100.1"])
+        env = {**os.environ, "BASH_ENV": str(hook)}
+        for label, extra_args, first_name, second_name in cases:
+            with self.subTest(kind=label):
+                if backup_dir.exists():
+                    shutil.rmtree(backup_dir)
+                self.current["name"] = f"{label}-1"
+                first = subprocess.run(
+                    ["bash", str(self.directory / "bin" / "ngnix.sh"), *extra_args],
+                    capture_output=True, text=True, timeout=10, env=env,
+                )
+                self.assertEqual(first.returncode, 0, msg=first.stderr)
+                self.current["name"] = f"{label}-2"
+                second = subprocess.run(
+                    ["bash", str(self.directory / "bin" / "ngnix.sh"), *extra_args],
+                    capture_output=True, text=True, timeout=10, env=env,
+                )
+                self.assertEqual(second.returncode, 0, msg=second.stderr)
+                first_path = backup_dir / first_name
+                second_path = backup_dir / second_name
+                self.assertTrue(first_path.is_file(), msg=list(backup_dir.iterdir()))
+                self.assertTrue(second_path.is_file(), msg=list(backup_dir.iterdir()))
+                self.assertEqual(json.loads(first_path.read_text())["name"], f"{label}-1")
+                self.assertEqual(json.loads(second_path.read_text())["name"], f"{label}-2")
+
+    def test_same_second_concurrent_backups_leave_two_distinct_files(self):
+        hook = self.directory / "fake_date.sh"
+        hook.write_text(f'date() {{\n{fake_backup_date_body("20261227_120000")}\n}}\n')
+        seed_blocklist_db(self.directory / "blocklist.db", ["198.51.100.1"])
+        env = {**os.environ, "BASH_ENV": str(hook)}
+        cmd = ["bash", str(self.directory / "bin" / "ngnix.sh")]
+        p1 = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+        p2 = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+        _, err1 = p1.communicate(timeout=20)
+        _, err2 = p2.communicate(timeout=20)
+        self.assertEqual(p1.returncode, 0, msg=err1)
+        self.assertEqual(p2.returncode, 0, msg=err2)
+        files = sorted((self.directory / "access_list_backups").glob("access_list_2_20261227_120000*.json"))
+        self.assertEqual(len(files), 2, msg=files)
+        for path in files:
+            self.assertEqual(json.loads(path.read_text()), self.current)
+        self.assertEqual(len(self.updates), 2)
+
+    def test_backup_permissions_follow_umask(self):
+        hook = self.directory / "umask.sh"
+        hook.write_text("umask 022\n")
+        result = self.run_script(env_extra={"BASH_ENV": str(hook)})
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        backups = list((self.directory / "access_list_backups").glob("access_list_2_*.json"))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(backups[0].stat().st_mode & 0o777, 0o644)
+
+    def test_apply_backup_failure_creates_no_marker_and_skips_put(self):
+        result = self._run_with_fake_cmd("ln", "return 1")
+        self.assert_fails_loudly(result)
+        self.assertIn("Failed to write backup", result.stderr)
+        self.assertFalse((self.directory / ".apply_pending_2").exists())
+        backup_dir = self.directory / "access_list_backups"
+        self.assertEqual(list(backup_dir.glob("*.json")) if backup_dir.exists() else [], [])
+
+    def test_apply_marker_removal_failure_warns_and_succeeds(self):
+        marker = self.directory / ".apply_pending_2"
+        result = self._run_with_fake_cmd(
+            "rm",
+            f'if [[ "$*" == *"{marker}"* ]]; then return 1; fi\ncommand rm "$@"',
+        )
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertEqual(len(self.updates), 1)
+        self.assertIn("WARNING: Failed to remove marker", result.stderr)
+        self.assertIn("WARNING: Failed to remove marker", self.status_log_text())
+        self.assertTrue(marker.exists())
+
 
 class RollbackTest(FailurePathsMixin, unittest.TestCase):
     """Harness for rollback_access_list.sh against a mock NPM."""
@@ -967,6 +1074,10 @@ class RollbackTest(FailurePathsMixin, unittest.TestCase):
     def status_log_text(self):
         log = self.directory / "pipeline_status.log"
         return log.read_text() if log.exists() else ""
+
+    def _clear_backups(self):
+        for f in (self.directory / "access_list_backups").iterdir():
+            f.unlink()
 
     def run_rollback(self, *args):
         return subprocess.run(
@@ -1096,12 +1207,14 @@ class RollbackTest(FailurePathsMixin, unittest.TestCase):
 
     def test_rollback_rejects_unexpected_live_response_shape(self):
         backup_dir = self.directory / "access_list_backups"
-        self.current = {}
-        result = self.run_script()
-        self.assert_fails_loudly(result)
-        self.assertIn("not a valid Access List", result.stderr)
-        self.assertIn("not a valid Access List", self.status_log_text())
-        self.assertEqual(list(backup_dir.glob("access_list_2_before_rollback_*.json")), [])
+        for label, payload in [("empty object", {}), ("top-level array", [])]:
+            with self.subTest(label=label):
+                self.current = payload
+                result = self.run_script()
+                self.assert_fails_loudly(result)
+                self.assertIn("not a valid Access List", result.stderr)
+                self.assertIn("not a valid Access List", self.status_log_text())
+                self.assertEqual(list(backup_dir.glob("access_list_2_before_rollback_*.json")), [])
 
     def test_rollback_writes_safety_backup_and_status_record(self):
         result = self.run_rollback()
@@ -1155,8 +1268,7 @@ class RollbackTest(FailurePathsMixin, unittest.TestCase):
     def test_empty_backup_directory_gives_clear_error(self):
         # When the backup directory exists but is empty, rollback must fail with a clear error.
         backup_dir = self.directory / "access_list_backups"
-        for f in backup_dir.iterdir():
-            f.unlink()
+        self._clear_backups()
         result = self.run_rollback()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("No backup files found", result.stderr)
@@ -1223,8 +1335,7 @@ class RollbackTest(FailurePathsMixin, unittest.TestCase):
 
     def test_malformed_backup_names_are_warned_and_ignored(self):
         backup_dir = self.directory / "access_list_backups"
-        for f in backup_dir.iterdir():
-            f.unlink()
+        self._clear_backups()
         # Looks newer but does not follow the naming scheme.
         (backup_dir / "access_list_2_20260109_15000.json").write_text("{}")
         good = dict(self.backup_fixture, clients=[{"directive": "deny", "address": "10.20.30.40"}])
@@ -1236,8 +1347,7 @@ class RollbackTest(FailurePathsMixin, unittest.TestCase):
 
     def test_only_malformed_names_gives_clear_error(self):
         backup_dir = self.directory / "access_list_backups"
-        for f in backup_dir.iterdir():
-            f.unlink()
+        self._clear_backups()
         (backup_dir / "access_list_2_20260109_15000.json").write_text("{}")
         result = self.run_rollback()
         self.assertNotEqual(result.returncode, 0)
@@ -1245,8 +1355,7 @@ class RollbackTest(FailurePathsMixin, unittest.TestCase):
 
     def test_newest_is_chosen_across_year_boundary(self):
         backup_dir = self.directory / "access_list_backups"
-        for f in backup_dir.iterdir():
-            f.unlink()
+        self._clear_backups()
         for name, address in [
             ("access_list_2_20251231_235959.json", "10.0.0.31"),
             ("access_list_2_20260101_000000.json", "10.0.0.1"),
@@ -1337,6 +1446,144 @@ class RollbackTest(FailurePathsMixin, unittest.TestCase):
             {"directive": "deny", "address": "10.0.0.99"},
             {"directive": "allow", "address": "all"},
         ])
+
+    def test_access_list_id_is_matched_literally(self):
+        env_file = self.directory / ".env"
+        env_file.write_text(env_file.read_text().replace("ACCESS_LIST_ID=2", "ACCESS_LIST_ID=1.1"))
+        backup_dir = self.directory / "access_list_backups"
+        self._clear_backups()
+        decoy = dict(self.backup_fixture, clients=[{"directive": "deny", "address": "198.51.100.99"}])
+        target = dict(self.backup_fixture, clients=[{"directive": "deny", "address": "198.51.100.11"}])
+        (backup_dir / "access_list_1x1_20260105_000000.json").write_text(json.dumps(decoy))
+        (backup_dir / "access_list_1.1_20260101_000000.json").write_text(json.dumps(target))
+
+        result = self.run_rollback()
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        addresses = {c["address"] for c in self.updates[0]["clients"]}
+        self.assertIn("198.51.100.11", addresses)
+        self.assertNotIn("198.51.100.99", addresses)
+
+    def test_other_access_lists_are_ignored_silently(self):
+        backup_dir = self.directory / "access_list_backups"
+        self._clear_backups()
+        (backup_dir / "access_list_3_20260105_000000.json").write_text(json.dumps(self.backup_fixture))
+
+        result = self.run_rollback()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("No backup files found", result.stderr)
+        self.assertNotIn("Warning", result.stderr)
+
+    def test_same_second_safety_backups_leave_two_distinct_files(self):
+        backup_dir = self.directory / "access_list_backups"
+        fake_date_body = fake_backup_date_body("20261227_120000")
+        first_current = dict(self.current, clients=[{"directive": "deny", "address": "192.0.2.1"}])
+        second_current = dict(self.current, clients=[{"directive": "deny", "address": "192.0.2.2"}])
+
+        self.current = first_current
+        first = self._run_with_fake_cmd("date", fake_date_body)
+        self.assertEqual(first.returncode, 0, msg=first.stderr)
+
+        self.current = second_current
+        second = self._run_with_fake_cmd("date", fake_date_body)
+        self.assertEqual(second.returncode, 0, msg=second.stderr)
+
+        first_safety = backup_dir / "access_list_2_before_rollback_20261227_120000.json"
+        second_safety = backup_dir / "access_list_2_before_rollback_20261227_120000_1.json"
+        self.assertTrue(first_safety.is_file(), msg=list(backup_dir.iterdir()))
+        self.assertTrue(second_safety.is_file(), msg=list(backup_dir.iterdir()))
+        self.assertEqual(json.loads(first_safety.read_text()), first_current)
+        self.assertEqual(json.loads(second_safety.read_text()), second_current)
+
+    def test_select_newest_handles_same_second_suffix_and_ignores_suffixed_safety(self):
+        backup_dir = self.directory / "access_list_backups"
+        self._clear_backups()
+        for name, ip in (
+            ("access_list_2_20261227_115959.json", "198.51.100.1"),
+            ("access_list_2_20261227_120000.json", "198.51.100.2"),
+            ("access_list_2_20261227_120000_1.json", "198.51.100.3"),
+            ("access_list_2_20261227_120000_2.json", "198.51.100.4"),
+            ("access_list_2_20261227_120000_10.json", "198.51.100.10"),
+            ("access_list_2_before_rollback_20261227_120001_1.json", "198.51.100.99"),
+        ):
+            data = dict(self.backup_fixture, clients=[{"directive": "deny", "address": ip}])
+            (backup_dir / name).write_text(json.dumps(data))
+
+        result = self.run_rollback()
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        addresses = {c["address"] for c in self.updates[0]["clients"]}
+        self.assertIn("198.51.100.10", addresses)
+        self.assertNotIn("198.51.100.99", addresses)
+        self.assertNotIn("Warning", result.stderr)
+
+    def test_select_newest_ignores_dry_run_backups_without_warning(self):
+        backup_dir = self.directory / "access_list_backups"
+        self._clear_backups()
+        for name, ip in (
+            ("access_list_2_20261227_120000.json", "198.51.100.20"),
+            ("access_list_2_dry_run_20261227_120005.json", "198.51.100.50"),
+            ("access_list_2_dry_run_20261227_120005_1.json", "198.51.100.51"),
+        ):
+            data = dict(self.backup_fixture, clients=[{"directive": "deny", "address": ip}])
+            (backup_dir / name).write_text(json.dumps(data))
+
+        result = self.run_rollback()
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        addresses = {c["address"] for c in self.updates[0]["clients"]}
+        self.assertIn("198.51.100.20", addresses)
+        self.assertNotIn("198.51.100.50", addresses)
+        self.assertNotIn("198.51.100.51", addresses)
+        self.assertNotIn("Warning", result.stderr)
+
+    def test_only_dry_run_backups_gives_clear_error_without_warning(self):
+        backup_dir = self.directory / "access_list_backups"
+        self._clear_backups()
+        (backup_dir / "access_list_2_dry_run_20261227_120005.json").write_text(
+            json.dumps(self.backup_fixture)
+        )
+
+        result = self.run_rollback()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("No backup files found", result.stderr)
+        self.assertNotIn("Warning", result.stderr)
+
+    def test_rollback_prints_formatted_proxy_response_json_and_messages(self):
+        backup_file = self.directory / "access_list_backups" / "access_list_2_20260101_120000.json"
+        result = self.run_rollback()
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        response, end_idx = json.JSONDecoder().raw_decode(result.stdout)
+        self.assertEqual(response, self.updates[0])
+        self.assertIn("\n  ", result.stdout[:end_idx])
+        trailing = result.stdout[end_idx:]
+        safety = list((self.directory / "access_list_backups").glob("access_list_2_before_rollback_*.json"))
+        self.assertEqual(len(safety), 1)
+        self.assertIn(f"Restored access list from {backup_file}", trailing)
+        self.assertIn(f"Current state backup saved to {safety[0]}", trailing)
+
+    def assert_restore_succeeds_with_warning(self, result, warning):
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertEqual(len(self.updates), 1)
+        self.assertIn(warning, result.stderr)
+        self.assertIn(warning, self.status_log_text())
+        safety = list((self.directory / "access_list_backups").glob("access_list_2_before_rollback_*.json"))
+        self.assertEqual(len(safety), 1)
+        self.assertIn(f"Current state backup saved to {safety[0]}", result.stdout)
+
+    def test_non_json_put_response_warns_and_succeeds(self):
+        self.put_raw_body = b"<html>ok</html>"
+        self.assert_restore_succeeds_with_warning(
+            self.run_script(), "Restore was applied but its response could not be displayed"
+        )
+
+    def test_response_file_write_failure_warns_and_succeeds(self):
+        # A directory where the response file goes makes the redirect fail.
+        result = self._run_with_fake_cmd("mktemp", (
+            'if [[ "$1" == "-d" ]]; then\n'
+            '  local d; d=$(command mktemp -d) && mkdir "$d/rollback_response.json" && echo "$d"\n'
+            '  return\nfi\ncommand mktemp "$@"'
+        ))
+        self.assert_restore_succeeds_with_warning(
+            result, "Restore was applied but its response could not be saved"
+        )
 
 
 def make_fixed_backup_date_bin(directory, fixed_ts="20261230_120000"):
@@ -1478,7 +1725,7 @@ class ScrapeTest(unittest.TestCase):
         self.assertNotIn("value too great for base", result.stderr)
 
     def test_scrape_works_without_backup_naming_or_retired_ipv4_module(self):
-        (self.directory / "lib" / "backup_naming.sh").unlink()
+        self.assertFalse((self.directory / "lib" / "backup_naming.sh").exists())
         self.assertFalse((self.directory / "lib" / "ipv4_validator.sh").exists())
         fixture = self.directory / "fixture.log"
         fixture.write_text("[Client 203.0.113.5] denied\n")
@@ -2203,342 +2450,6 @@ def run_bash(script, *modules, strict=True, input=None):
     )
 
 
-class BackupNamingTest(unittest.TestCase):
-    """lib/backup_naming.sh and write_backup, driven directly through bash."""
-
-    def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        self.dir = Path(self.temp.name)
-
-    def run_bash(self, script, *, strict=True, source_modules=("env.sh", "backup_naming.sh")):
-        return run_bash(script, *source_modules, strict=strict)
-
-    def bash(self, script):
-        return run_bash(script, "env.sh", "backup_naming.sh", "npm_client.sh")
-
-    def test_names_follow_documented_scheme(self):
-        result = self.bash("apply_backup_name 7; echo; safety_backup_name 7")
-        apply_name, safety_name = result.stdout.split("\n")[:2]
-        self.assertRegex(apply_name, r"^access_list_7_\d{8}_\d{6}\.json$")
-        self.assertRegex(safety_name, r"^access_list_7_before_rollback_\d{8}_\d{6}\.json$")
-
-    def test_dry_run_backup_name_and_write_backup(self):
-        result = self.bash(f"dry_run_backup_name 7; echo; write_backup '{self.dir}' 7 '{{}}' _dry_run")
-        self.assertEqual(result.returncode, 0, msg=result.stderr)
-        name, path = result.stdout.strip().splitlines()
-        self.assertRegex(name, r"^access_list_7_dry_run_\d{8}_\d{6}\.json$")
-        self.assertRegex(Path(path).name, r"^access_list_7_dry_run_\d{8}_\d{6}\.json$")
-
-    def test_write_backup_uses_naming_authority(self):
-        result = self.bash(
-            f"write_backup '{self.dir}' 7 '{{}}'; write_backup '{self.dir}' 7 '{{}}' _before_rollback",
-        )
-        self.assertEqual(result.returncode, 0, msg=result.stderr)
-        names = [Path(p).name for p in result.stdout.split()]
-        self.assertRegex(names[0], r"^access_list_7_\d{8}_\d{6}\.json$")
-        self.assertRegex(names[1], r"^access_list_7_before_rollback_\d{8}_\d{6}\.json$")
-
-    def test_write_backup_rejects_unknown_suffix(self):
-        result = self.bash(f"write_backup '{self.dir}' 7 '{{}}' _before_rollbak")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("unknown backup suffix", result.stderr)
-        self.assertEqual(list(self.dir.iterdir()), [])
-
-    def test_access_list_id_is_matched_literally(self):
-        # '.' must not act as a regex wildcard, '*' not as a glob.
-        (self.dir / "access_list_1x1_20260105_000000.json").write_text("{}")
-        (self.dir / "access_list_1.1_20260101_000000.json").write_text("{}")
-        result = self.bash(f"select_newest_apply_backup '{self.dir}' '1.1'")
-        self.assertEqual(result.returncode, 0, msg=result.stderr)
-        self.assertEqual(Path(result.stdout.strip()).name, "access_list_1.1_20260101_000000.json")
-
-    def test_other_access_lists_are_ignored_silently(self):
-        (self.dir / "access_list_3_20260105_000000.json").write_text("{}")
-        result = self.bash(f"select_newest_apply_backup '{self.dir}' 2")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertNotIn("Warning", result.stderr)
-
-    def test_same_second_backups_leave_two_distinct_files(self):
-        cases = [
-            (
-                "apply",
-                "",
-                r"^access_list_7_20261227_120000\.json$",
-                r"^access_list_7_20261227_120000_1\.json$",
-            ),
-            (
-                "safety",
-                " _before_rollback",
-                r"^access_list_7_before_rollback_20261227_120000\.json$",
-                r"^access_list_7_before_rollback_20261227_120000_1\.json$",
-            ),
-            (
-                "dry_run",
-                " _dry_run",
-                r"^access_list_7_dry_run_20261227_120000\.json$",
-                r"^access_list_7_dry_run_20261227_120000_1\.json$",
-            ),
-        ]
-        for label, suffix_arg, first_pattern, second_pattern in cases:
-            with self.subTest(kind=label):
-                result = self.bash(
-                    "date() { echo '20261227_120000'; }\n"
-                    f"write_backup '{self.dir}' 7 '{{\"run\":1}}'{suffix_arg}\n"
-                    f"write_backup '{self.dir}' 7 '{{\"run\":2}}'{suffix_arg}",
-                )
-                self.assertEqual(result.returncode, 0, msg=result.stderr)
-                paths = [Path(p) for p in result.stdout.strip().splitlines()]
-                self.assertEqual(len(paths), 2, msg=result.stdout)
-                self.assertNotEqual(paths[0], paths[1])
-                self.assertRegex(paths[0].name, first_pattern)
-                self.assertRegex(paths[1].name, second_pattern)
-                self.assertEqual(json.loads(paths[0].read_text()), {"run": 1})
-                self.assertEqual(json.loads(paths[1].read_text()), {"run": 2})
-
-    def test_same_second_concurrent_backups_leave_two_distinct_files(self):
-        result = self.bash(
-            "date() { echo '20261227_120000'; }\n"
-            f"write_backup '{self.dir}' 7 '{{\"run\":1}}' >/dev/null &\n"
-            "p1=$!\n"
-            f"write_backup '{self.dir}' 7 '{{\"run\":2}}' >/dev/null &\n"
-            "p2=$!\n"
-            'wait "$p1" "$p2"',
-        )
-        self.assertEqual(result.returncode, 0, msg=result.stderr)
-        files = sorted(self.dir.glob("*.json"))
-        self.assertEqual(len(files), 2, msg=files)
-        runs = sorted(json.loads(f.read_text())["run"] for f in files)
-        self.assertEqual(runs, [1, 2])
-
-    def test_backup_permissions_follow_umask(self):
-        result = self.bash(f'umask 022; f=$(write_backup "{self.dir}" 2 "{{}}"); stat -c %a "$f"')
-        self.assertEqual(result.stdout.strip(), "644", msg=result.stderr)
-
-    def test_select_newest_handles_same_second_suffix_and_ignores_suffixed_safety(self):
-        for name in (
-            "access_list_7_20261227_115959.json",
-            "access_list_7_20261227_120000.json",
-            "access_list_7_20261227_120000_1.json",
-            "access_list_7_20261227_120000_2.json",
-            "access_list_7_20261227_120000_10.json",
-            "access_list_7_before_rollback_20261227_120001_1.json",
-        ):
-            (self.dir / name).write_text("{}")
-        result = self.bash(f"select_newest_apply_backup '{self.dir}' 7")
-        self.assertEqual(result.returncode, 0, msg=result.stderr)
-        self.assertEqual(Path(result.stdout.strip()).name, "access_list_7_20261227_120000_10.json")
-        self.assertNotIn("Warning", result.stderr)
-
-    def test_select_newest_ignores_dry_run_backups_without_warning(self):
-        for name in (
-            "access_list_7_20261227_120000.json",
-            "access_list_7_dry_run_20261227_120005.json",
-            "access_list_7_dry_run_20261227_120005_1.json",
-        ):
-            (self.dir / name).write_text("{}")
-        result = self.bash(f"select_newest_apply_backup '{self.dir}' 7")
-        self.assertEqual(result.returncode, 0, msg=result.stderr)
-        self.assertEqual(Path(result.stdout.strip()).name, "access_list_7_20261227_120000.json")
-        self.assertNotIn("Warning", result.stderr)
-
-    def test_only_dry_run_backups_gives_clear_error_without_warning(self):
-        (self.dir / "access_list_7_dry_run_20261227_120005.json").write_text("{}")
-        result = self.bash(f"select_newest_apply_backup '{self.dir}' 7")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("No backup files found", result.stderr)
-        self.assertNotIn("Warning", result.stderr)
-
-    def test_npm_client_does_not_define_backup_functions(self):
-        result = self.run_bash(
-            "! declare -F write_backup >/dev/null\n! declare -F _backup_error >/dev/null",
-            source_modules=("env.sh", "npm_client.sh"),
-        )
-        self.assertEqual(result.returncode, 0, msg=result.stderr)
-
-    def test_backup_module_writes_backup_without_npm_client(self):
-        result = self.run_bash(f"write_backup '{self.dir}' '7' '{{\"ok\":true}}'")
-        self.assertEqual(result.returncode, 0, msg=result.stderr)
-        path = Path(result.stdout.strip())
-        self.assertTrue(path.is_file(), msg=result.stdout)
-        self.assertEqual(json.loads(path.read_text()), {"ok": True})
-
-    def test_backup_functions_accept_explicit_inputs_without_globals(self):
-        result = self.run_bash(
-            f"""unset ACCESS_LIST_ID BACKUP_DIR
-apply_backup_name 7; echo
-safety_backup_name 7; echo
-dry_run_backup_name 7; echo
-backup_name_for_suffix 7 _dry_run; echo
-path=$(write_backup '{self.dir}' 7 '{{"ok":true}}')
-selected=$(select_newest_apply_backup '{self.dir}' 7)
-resolved=$(resolve_backup_file '{self.dir}' 7)
-[[ "$path" == "$selected" && "$selected" == "$resolved" ]]
-printf '%s\n' "$resolved"
-""",
-        )
-        self.assertEqual(result.returncode, 0, msg=result.stderr)
-        lines = result.stdout.strip().splitlines()
-        self.assertEqual(len(lines), 5, msg=result.stdout)
-        self.assertRegex(lines[0], r"^access_list_7_\d{8}_\d{6}\.json$")
-        self.assertRegex(lines[1], r"^access_list_7_before_rollback_\d{8}_\d{6}\.json$")
-        self.assertRegex(lines[2], r"^access_list_7_dry_run_\d{8}_\d{6}\.json$")
-        self.assertRegex(lines[3], r"^access_list_7_dry_run_\d{8}_\d{6}\.json$")
-        self.assertRegex(Path(lines[4]).name, r"^access_list_7_\d{8}_\d{6}\.json$")
-
-    def test_missing_explicit_inputs_return_error_without_exiting_shell(self):
-        result = self.run_bash(
-            f"""unset ACCESS_LIST_ID BACKUP_DIR
-apply_backup_name ""
-echo "after_apply=$?"
-write_backup "" "7" '{{}}'
-echo "after_empty_dir=$?"
-write_backup '{self.dir}' "" '{{}}'
-echo "after_empty_id=$?"
-select_newest_apply_backup "" "7"
-echo "after_select_dir=$?"
-resolve_backup_file "" "7"
-echo "after_resolve_dir=$?"
-""",
-            strict=False,
-        )
-        self.assertEqual(result.returncode, 0, msg=result.stderr)
-        self.assertEqual(
-            result.stdout.strip().splitlines(),
-            [
-                "after_apply=1",
-                "after_empty_dir=1",
-                "after_empty_id=1",
-                "after_select_dir=1",
-                "after_resolve_dir=1",
-            ],
-            msg=result.stderr,
-        )
-
-    def test_snapshot_and_write_saves_backup_and_preserves_body(self):
-        log_file = self.dir / "calls.log"
-        result = self.run_bash(
-            f"""unset ACCESS_LIST_ID BACKUP_DIR
-BODY=""
-put_access_list() {{
-  printf '%s|%s|%s\n' "$2" "$3" "$1" >>'{log_file}'
-  BODY='{{"restored":true}}'
-}}
-saved=""
-snapshot_and_write_access_list '{self.dir}' 7 '{{"before":true}}' '_before_rollback' '{{"after":true}}' 'restore' saved
-printf '%s\n%s\n' "$saved" "$BODY"
-""",
-        )
-        self.assertEqual(result.returncode, 0, msg=result.stderr)
-        saved_path, body = result.stdout.strip().splitlines()
-        self.assertRegex(Path(saved_path).name, r"^access_list_7_before_rollback_\d{8}_\d{6}\.json$")
-        self.assertEqual(json.loads(Path(saved_path).read_text()), {"before": True})
-        self.assertEqual(body, '{"restored":true}')
-        self.assertEqual(log_file.read_text().strip(), 'restore|7|{"after":true}')
-
-    def test_snapshot_and_write_skips_put_and_marker_when_backup_fails(self):
-        marker = self.dir / ".apply_pending_7"
-        put_called = self.dir / "put_called"
-        result = self.run_bash(
-            f"""put_access_list() {{ : >'{put_called}'; }}
-saved=""
-snapshot_and_write_access_list '{self.dir}' 7 'not-json' '' '{{"after":true}}' 'update' saved '{marker}'
-echo "rc=$?"
-""",
-            strict=False,
-        )
-        self.assertEqual(result.returncode, 0, msg=result.stderr)
-        self.assertEqual(result.stdout.strip(), "rc=1", msg=result.stderr)
-        self.assertFalse(put_called.exists())
-        self.assertFalse(marker.exists())
-        self.assertEqual(list(self.dir.glob("*.json")), [])
-
-    def test_snapshot_and_write_manages_pending_marker(self):
-        marker = self.dir / ".apply_pending_7"
-        status_log = self.dir / "status.log"
-        # First call fails on PUT -> marker stays on disk.
-        fail_result = self.run_bash(
-            f"""STATUS_LOG='{status_log}'
-put_access_list() {{ return 1; }}
-saved=""
-snapshot_and_write_access_list '{self.dir}' 7 '{{"v":1}}' '' '{{"v":2}}' 'update' saved '{marker}'
-echo "rc=$?"
-""",
-            strict=False,
-        )
-        self.assertEqual(fail_result.stdout.strip(), "rc=1", msg=fail_result.stderr)
-        self.assertTrue(marker.exists())
-
-        # Second call sees existing marker -> logs retry, removes marker on success.
-        ok_result = self.run_bash(
-            f"""STATUS_LOG='{status_log}'
-put_access_list() {{ [[ -e '{marker}' ]]; }}
-saved=""
-snapshot_and_write_access_list '{self.dir}' 7 '{{"v":1}}' '' '{{"v":2}}' 'update' saved '{marker}'
-""",
-        )
-        self.assertEqual(ok_result.returncode, 0, msg=ok_result.stderr)
-        self.assertFalse(marker.exists())
-        self.assertIn("Retrying unfinished update of access list 7", status_log.read_text())
-
-    def test_snapshot_and_write_marker_creation_failure_skips_put(self):
-        missing_dir_marker = self.dir / "missing_dir" / ".apply_pending_7"
-        put_called = self.dir / "put_called"
-        result = self.run_bash(
-            f"""put_access_list() {{ : >'{put_called}'; }}
-saved=""
-snapshot_and_write_access_list '{self.dir}' 7 '{{"v":1}}' '' '{{"v":2}}' 'update' saved '{missing_dir_marker}'
-echo "rc=$?"
-""",
-            strict=False,
-        )
-        self.assertEqual(result.stdout.strip(), "rc=1", msg=result.stderr)
-        self.assertIn("Failed to create marker", result.stderr)
-        self.assertFalse(put_called.exists())
-
-    def test_snapshot_and_write_marker_removal_failure_warns_and_succeeds(self):
-        marker = self.dir / ".apply_pending_7"
-        status_log = self.dir / "status.log"
-        result = self.run_bash(
-            f"""STATUS_LOG='{status_log}'
-put_access_list() {{ return 0; }}
-rm() {{
-  if [[ "$*" == *"{marker}"* ]]; then return 1; fi
-  command rm "$@"
-}}
-saved=""
-snapshot_and_write_access_list '{self.dir}' 7 '{{"v":1}}' '' '{{"v":2}}' 'update' saved '{marker}'
-""",
-        )
-        self.assertEqual(result.returncode, 0, msg=result.stderr)
-        self.assertIn("WARNING: Failed to remove marker", result.stderr)
-        self.assertIn("WARNING: Failed to remove marker", status_log.read_text())
-
-    def test_snapshot_and_write_rejects_invalid_output_var_or_empty_action(self):
-        result = self.run_bash(
-            f"""put_access_list() {{ echo "PUT_SHOULD_NOT_RUN" >&2; return 1; }}
-snapshot_and_write_access_list '{self.dir}' 7 '{{"v":1}}' '' '{{"v":2}}' 'update' 'bad-var'
-echo "bad_var=$?"
-saved=""
-snapshot_and_write_access_list '{self.dir}' 7 '{{"v":1}}' '' '{{"v":2}}' '' saved
-echo "empty_action=$?"
-unset -f put_access_list
-snapshot_and_write_access_list '{self.dir}' 7 '{{"v":1}}' '' '{{"v":2}}' 'update' saved '{self.dir}/.apply_pending_7'
-echo "missing_put=$?"
-""",
-            strict=False,
-        )
-        self.assertEqual(
-            result.stdout.strip().splitlines(),
-            ["bad_var=1", "empty_action=1", "missing_put=1"],
-            msg=result.stderr,
-        )
-        self.assertNotIn("PUT_SHOULD_NOT_RUN", result.stderr)
-        self.assertIn("put_access_list is not defined", result.stderr)
-        self.assertFalse((self.dir / ".apply_pending_7").exists())
-        self.assertEqual(list(self.dir.glob("*.json")), [])
-
-
 class IpExtractorTest(unittest.TestCase):
     """lib/ip_extractor.sh extracts and validates Client IPs from log lines on stdin."""
 
@@ -2969,7 +2880,7 @@ class RevokeIpTest(unittest.TestCase):
                 self.assertFalse(self.backup_dir.exists())
 
     def test_revoke_works_without_backup_naming_or_retired_ipv4_module(self):
-        (self.directory / "lib" / "backup_naming.sh").unlink()
+        self.assertFalse((self.directory / "lib" / "backup_naming.sh").exists())
         self.assertFalse((self.directory / "lib" / "ipv4_validator.sh").exists())
         seed_blocklist_db(self.db_path, ["203.0.113.5"])
 

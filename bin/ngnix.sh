@@ -8,7 +8,6 @@ trap 'echo "ERROR: $(basename "$0") failed at line $LINENO" >&2' ERR
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 source "$REPO_ROOT/lib/env.sh"
-source "$REPO_ROOT/lib/backup_naming.sh"
 source "$REPO_ROOT/lib/npm_client.sh"
 source "$REPO_ROOT/lib/payload_builder.sh"
 source "$REPO_ROOT/lib/blocklist_db.sh"
@@ -19,7 +18,6 @@ init_env "$CONFIG_DIR" NPM_URL NPM_EMAIL NPM_PASSWORD ACCESS_LIST_ID
 # Script-specific paths
 # ---------------------------------------------------------------------------
 DB_FILE=$(blocklist_db_path "$STATE_DIR")
-BACKUP_DIR="$STATE_DIR/access_list_backups"
 STATUS_LOG="$LOG_DIR/pipeline_status.log"
 
 # ---------------------------------------------------------------------------
@@ -28,7 +26,6 @@ STATUS_LOG="$LOG_DIR/pipeline_status.log"
 main() {
   local dry_run=false
   local backup_file
-  local pending_marker="$STATE_DIR/.apply_pending_${ACCESS_LIST_ID}"
   if [[ "${1:-}" == "--dry-run" ]]; then
     dry_run=true
   elif [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
@@ -37,23 +34,31 @@ main() {
     exit 0
   fi
 
-  # --- Authenticate ---
-  authenticate
+  # --- Create temp dir cleaned up on exit ---
+  local tmp_dir
+  tmp_dir=$(mktemp -d) || {
+    echo "ERROR: Failed to create temporary file" >&2
+    log_status "ERROR: Failed to create temporary file"
+    exit 1
+  }
+  # shellcheck disable=SC2064
+  trap "rm -rf '$tmp_dir'" EXIT
 
-  # --- Fetch current access list ---
-  CURRENT=$(fetch_access_list)
-
-  # --- Validate live access list shape before planning or writing ---
-  require_valid_access_list "Invalid access list response from API" <<<"$CURRENT" || exit 1
+  # --- Authenticate, fetch, and validate live access list ---
+  local current_file="$tmp_dir/current_access_list.json"
+  # shellcheck disable=SC2154 # ACCESS_LIST_ID is exported by init_env from .env
+  fetch_live_access_list "$ACCESS_LIST_ID" "$current_file" || exit 1
+  local current
+  current=$(cat "$current_file")
 
   # --- Extract currently denied IPs ---
   local CURRENT_DENY_IPS_JSON
   CURRENT_DENY_IPS_JSON=$(jq -c '
     (.clients // [])
     | map(select(.directive == "deny") | .address)
-  ' <<<"$CURRENT") || {
+  ' "$current_file") || {
     echo "ERROR: Failed to extract current deny IPs from API response" >&2
-    echo "DEBUG: API Response: $(echo "$CURRENT" | head -c 500)" >&2
+    echo "DEBUG: API Response: $(echo "$current" | head -c 500)" >&2
     log_status "ERROR: Failed to extract current deny IPs from API response"
     exit 1
   }
@@ -67,14 +72,6 @@ main() {
   fi
 
   # --- Read active entries from blocklist.db and validate at the trust boundary ---
-  local tmp_dir
-  tmp_dir=$(mktemp -d) || {
-    echo "ERROR: Failed to create temporary file" >&2
-    log_status "ERROR: Failed to create temporary file"
-    exit 1
-  }
-  # shellcheck disable=SC2064
-  trap "rm -rf '$tmp_dir'" EXIT
   local deny_rules_file="$tmp_dir/deny_rules_file"
   local valid_ips_file="$tmp_dir/valid_ips_file"
   local current_deny_file="$tmp_dir/current_deny_file"
@@ -117,7 +114,7 @@ main() {
 
   # --- Build payload through the single payload module ---
   local PAYLOAD
-  PAYLOAD=$(build_access_list_payload "$CURRENT" "$DENY_RULES" false true) || {
+  PAYLOAD=$(build_access_list_payload "$current" "$DENY_RULES" false true) || {
     echo "ERROR: Failed to build access list payload" >&2
     log_status "ERROR: Failed to build access list payload"
     exit 1
@@ -125,14 +122,14 @@ main() {
 
   # --- The payload module answers whether the plan differs from live ---
   local plan_differs
-  plan_differs=$(payload_differs_from_live "$CURRENT" "$PAYLOAD") || {
+  plan_differs=$(payload_differs_from_live "$current" "$PAYLOAD") || {
     echo "ERROR: Failed to compare planned payload with live access list" >&2
     log_status "ERROR: Failed to compare planned payload with live access list"
     exit 1
   }
 
   # --- No-op: plan equals live state, nothing unfinished; no Backup, no PUT ---
-  if ! $dry_run && [[ "$plan_differs" != "true" && ! -e "$pending_marker" ]]; then
+  if ! $dry_run && [[ "$plan_differs" != "true" ]] && ! access_list_apply_pending "$STATE_DIR" "$ACCESS_LIST_ID"; then
     log_status "INFO: No changes; access list $ACCESS_LIST_ID already matches the plan"
     echo "No changes: access list $ACCESS_LIST_ID already matches the plan"
     exit 0
@@ -140,12 +137,10 @@ main() {
 
   # --- Dry-run: back up current state, show what would change, and stop ---
   if $dry_run; then
-    local dry_run_suffix
-    dry_run_suffix=$(dry_run_backup_suffix) || exit 1
-    backup_file=$(write_backup "$BACKUP_DIR" "$ACCESS_LIST_ID" "$CURRENT" "$dry_run_suffix") || exit 1
+    backup_file=$(save_dry_run_backup "$STATE_DIR" "$ACCESS_LIST_ID" "$current") || exit 1
     echo "=== DRY RUN — no changes will be applied ===" >&2
     echo "Access list would change: $plan_differs" >&2
-    if [[ -e "$pending_marker" ]]; then
+    if access_list_apply_pending "$STATE_DIR" "$ACCESS_LIST_ID"; then
       echo "Unfinished update pending: the next Apply will re-send it" >&2
     fi
     echo "New deny rules to add: $NEW_DENY_COUNT" >&2
@@ -161,9 +156,7 @@ main() {
   fi
 
   # --- Snapshot current state, then apply update ---
-  snapshot_and_write_access_list \
-    "$BACKUP_DIR" "$ACCESS_LIST_ID" "$CURRENT" "" "$PAYLOAD" "update" \
-    backup_file "$pending_marker" || exit 1
+  backup_file=$(commit_access_list_apply "$STATE_DIR" "$ACCESS_LIST_ID" "$current" "$PAYLOAD") || exit 1
 
   if [[ "$NEW_DENY_COUNT" -eq 0 ]]; then
     log_status "INFO: No IPs were updated in access list $ACCESS_LIST_ID"
