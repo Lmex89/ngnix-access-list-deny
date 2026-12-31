@@ -35,7 +35,7 @@ Preconditions:
 ## Gotchas
 
 - `bin/main.sh` always runs `logs_reader_access_list.sh` with **no arguments** (Docker mode), so proving `main.sh` requires the `BASH_FUNC_docker%%` stub (or real Docker).
-- `main.sh` ignores all arguments: `main.sh --dry-run` performs a live Apply.
+- `main.sh` takes no arguments: any argument prints usage and exits `1` before Scrape.
 - `bin/main.sh` checks for `bin/nignix.sh` first, then `bin/ngnix.sh`.
 - Do **not** run `bin/main.sh` directly without `npm_verify.py` (or explicit `CONFIG_DIR`/`STATE_DIR`/`LOG_DIR`) — it mutates the live NPM Access List.
 - Real cron `PATH`, permissions, and live Docker/NPM behavior remain unverified in the isolated stand-in.
