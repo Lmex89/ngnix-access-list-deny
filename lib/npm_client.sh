@@ -23,6 +23,9 @@ export PATH="/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
 # ---------------------------------------------------------------------------
 # Private HTTP transport
 # ---------------------------------------------------------------------------
+# Never trust a token inherited from the environment.
+_NPM_TOKEN=""
+
 # Perform an API request. Updates private _NPM_HTTP_CODE and _NPM_BODY; both
 # are reset on every call so a failed request can never expose a prior response.
 # Returns 1 (and logs) when curl itself fails.

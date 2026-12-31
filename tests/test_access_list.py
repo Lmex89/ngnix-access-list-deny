@@ -91,12 +91,14 @@ def make_npm_handler(state):
 
         def do_POST(self):
             self.rfile.read(int(self.headers["Content-Length"]))
+            state.auth_posts.append(self.path)
             if state.auth_status != 200:
                 self.respond_status(state.auth_status, {"error": "nope"})
                 return
             self.respond({"token": "test-token"})
 
         def do_GET(self):
+            state.auth_headers.append(self.headers["Authorization"])
             if state.get_status != 200:
                 self.respond_status(state.get_status, {"error": "boom"})
                 return
@@ -105,6 +107,7 @@ def make_npm_handler(state):
             self.respond(state.current)
 
         def do_PUT(self):
+            state.auth_headers.append(self.headers["Authorization"])
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             if state.put_status != 200:
                 if state.put_saves_on_error:
@@ -124,6 +127,8 @@ def make_npm_handler(state):
 
 def start_mock_npm(test_case):
     test_case.updates = []
+    test_case.auth_posts = []
+    test_case.auth_headers = []
     test_case.auth_status = 200
     test_case.get_status = 200
     test_case.put_status = 200
@@ -161,6 +166,12 @@ class FailurePathsMixin:
         self.assert_fails_loudly(result)
         self.assertIn("Authentication failed (HTTP 401)", result.stderr)
         self.assertIn("Authentication failed (HTTP 401)", self.status_log_text())
+
+    def test_inherited_token_is_ignored(self):
+        result = self.run_script(env_extra={"_NPM_TOKEN": "inherited-token"})
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertEqual(self.auth_posts, ["/api/tokens"])
+        self.assertEqual(set(self.auth_headers), {"Bearer test-token"})
 
     def test_get_non_200_fails_loudly(self):
         self.get_status = 500

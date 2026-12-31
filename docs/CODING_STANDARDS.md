@@ -107,7 +107,7 @@ source "$REPO_ROOT/lib/npm_client.sh"
 Modules must:
 - Be idempotent (safe to source multiple times)
 - Not call `exit` (use `return` instead)
-- Define functions, not execute code at source time. Only exception: `lib/npm_client.sh` pins `PATH` for cron.
+- Define functions, not execute code at source time. Only exception: `lib/npm_client.sh` pins `PATH` for cron and resets its private `_NPM_TOKEN`.
 - Prefer explicit function arguments for module inputs (e.g. `lib/npm_client.sh` Access List operations, `lib/blocklist_db.sh`); existing HTTP/logging globals (`NPM_URL`, `STATUS_LOG`, etc.) are set by the caller
 - State their dependencies on other modules in the header comment (`lib/npm_client.sh` needs `log_status` from `lib/env.sh` and `require_valid_access_list` from `lib/payload_builder.sh`, so callers that fetch source all three)
 
